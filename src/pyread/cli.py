@@ -523,6 +523,8 @@ def _prepare_featured(books: list[dict]) -> tuple[FeaturedBook | None, SimpleQue
             try:
                 previous_id = featured.identifier if featured else previous
                 for candidate in _featured_candidates(books, previous_id, queued, topics, language):
+                    if topics != state.get_setting("categories") or language != state.get_setting("language"):
+                        break
                     queued.append(candidate)
                     save()
                     if not featured and len(queued) == 1:
@@ -604,17 +606,10 @@ def _home() -> None:
         state.set_setting("last_featured", featured.identifier)
     while True:
         books = state.list_books()
-        welcome_action = None
-        if first_launch or (not books and not empty_prompted):
-            welcome_action = _menu("Find your first book" if first_launch else "Your library is empty", [
-                ("Search for books", "search"),
-                ("Browse random book suggestions", "suggest"),
-                ("Go to your library", "library"),
-            ])
-            first_launch = False
+        discovery = first_launch or (not books and not empty_prompted)
+        title = "Find your first book" if first_launch else "Your library is empty"
+        first_launch = False
         empty_prompted = not books
-        if featured and any(book["identifier"] == featured.identifier for book in books):
-            featured = None
         last = state.last_read()
         labels = _saved_book_labels(books)
         rows = []
@@ -654,15 +649,32 @@ def _home() -> None:
             rows.insert(len(rows) - 1, (f"Read featured book · {book.title}", "featured"))
             return (*banner, *highlights, *_quote_header(book))
 
-        if welcome_action in ("search", "suggest"):
-            action = welcome_action
-        else:
-            action = _menu("Your library", rows, header=(*banner, *highlights, *quote),
-                           home=True, poll=show_ready if awaiting else None)
+        if discovery:
+            rows = [
+                ("Search for books", "search"),
+                ("Browse random book suggestions", "suggest"),
+                ("Settings", "settings"),
+                ("Go to your library", "library"),
+            ]
+            if featured:
+                rows.insert(2, (f"Read featured book · {featured.title}", "featured"))
+        action = _menu(title if discovery else "Your library", rows,
+                       header=(*banner, *highlights, *quote), home=not discovery,
+                       poll=show_ready if awaiting else None)
+        if discovery and action in (None, "library"):
+            continue
         if action in (None, "quit"):
             return
         if action == "settings":
+            preferences = (state.get_setting("categories"), state.get_setting("language"))
             _setup_preferences()
+            if not featured and preferences != (state.get_setting("categories"), state.get_setting("language")):
+                featured, ready = _prepare_featured(books)
+                awaiting = featured is None and bool(state.get_setting("categories"))
+                if featured:
+                    state.set_setting("last_featured", featured.identifier)
+            if discovery and not books:
+                empty_prompted = False
             continue
         if action == "remove":
             edits = [(f"Remove · {book['title']}", str(book["id"])) for book in books]
@@ -723,16 +735,18 @@ def _home() -> None:
 
 
 def _open_featured_book(book: FeaturedBook) -> None:
-    if _menu(book.title, [("Add and read", "read"), ("Back", "back")],
+    saved = next((item for item in state.list_books() if item["identifier"] == book.identifier), None)
+    action = "Read book" if saved else "Add and read"
+    if _menu(book.title, [(action, "read"), ("Back", "back")],
              header=_quote_header(book)) != "read":
         return
     console.clear()
     kind = "fiction" if book.category in SUGGESTION_TABS["Fiction"] else "nonfiction"
-    if not state.add_book(book.identifier, title=book.title, author=book.author,
+    if not saved and not state.add_book(book.identifier, title=book.title, author=book.author,
                           kind=kind, genre=book.category):
         console.print("Your library is full. Remove a book before adding this one.")
         return
-    saved = next(item for item in state.list_books() if item["identifier"] == book.identifier)
+    saved = saved or next(item for item in state.list_books() if item["identifier"] == book.identifier)
     next_command(None, False, saved["id"], 12, None, False)
 
 
@@ -1002,7 +1016,7 @@ def next_command(
     start = max(book["offset"], progress.start)
     text = raw_text[start:]
 
-    segments = collect_segments(text, target)
+    segments = collect_segments(text, target, reference=raw_text)
     excerpt = "\n\n".join(segment[0] for segment in segments)
     chars = segments[-1][2] if segments else 0
     if not excerpt:

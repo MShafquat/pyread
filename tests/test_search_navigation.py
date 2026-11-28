@@ -273,7 +273,7 @@ def test_removing_last_book_offers_discovery_without_settings(tmp_path, monkeypa
     def menu(title, rows, **kwargs):
         menus.append(title)
         if title == "Your library is empty":
-            assert [action for _, action in rows] == ["search", "suggest", "library"]
+            assert [action for _, action in rows] == ["search", "suggest", "settings", "library"]
         return next(actions)
 
     monkeypatch.setattr(cli, "_menu", menu)
@@ -306,3 +306,27 @@ def test_reset_can_empty_library_after_confirmation(tmp_path, monkeypatch):
     assert state.list_books() == []
     assert state.reading_stats() == []
     assert state.get_setting("setup_complete") == "yes"
+
+
+def test_empty_library_keeps_featured_book_when_returning_from_settings(tmp_path, monkeypatch):
+    from queue import SimpleQueue
+
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("setup_complete", "yes")
+    featured = cli.FeaturedBook("sample", "Featured Title", "Author", "history", ("One.", "Two."))
+    monkeypatch.setattr(cli, "_prepare_featured", lambda books: (featured, SimpleQueue()))
+    actions = iter(["settings", "library", None])
+    menus = []
+
+    def menu(title, rows, **kwargs):
+        assert any(action == "featured" for _, action in rows)
+        assert any("Featured Title" in str(line) for line in kwargs["header"])
+        menus.append(title)
+        return next(actions)
+
+    monkeypatch.setattr(cli, "_menu", menu)
+    monkeypatch.setattr(cli, "_setup_preferences", lambda: None)
+    cli._home()
+    assert menus == ["Your library is empty", "Your library is empty", "Your library"]

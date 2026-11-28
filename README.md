@@ -78,3 +78,5 @@ stays fixed during that session and appears when a suitable excerpt is available
 Book progress is an estimate based on your saved position in the cached edition.
 The reader also shows the current excerpt page. OCR cleanup removes recognizable
 scan artifacts while retaining the original cached text for bookmarks.
+
+Empty-library discovery includes Settings and keeps the featured excerpt visible when available. OCR cleanup also uses a small offline word-frequency model trained on the cached edition. It corrects clear digit-for-letter scan errors and leaves uncertain words alone.

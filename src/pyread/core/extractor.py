@@ -2,6 +2,8 @@
 
 import re
 
+from pyread.core.ocr_model import OCRModel
+
 
 def strip_front_matter(text: str) -> tuple[str, int]:
     """Return the text after likely front matter and its original offset."""
@@ -67,13 +69,14 @@ def book_text_end(text: str) -> int:
     return len(text[:end].rstrip())
 
 
-def collect_segments(text: str, target: int) -> list[tuple[str, int, int]]:
+def collect_segments(text: str, target: int, *, reference: str | None = None) -> list[tuple[str, int, int]]:
     """Return cleaned blocks with their start and end offsets in *text*."""
     text = text[:book_text_end(text)]
+    model = OCRModel((reference if reference is not None else text)[:500_000])
     segments = []
     words = 0
     for match in re.finditer(r"\S[\s\S]*?(?=\r?\n\s*\r?\n|\Z)", text):
-        cleaned = _clean_block(match.group())
+        cleaned = model.clean(_clean_block(match.group()))
         if not cleaned:
             continue
         segments.append((cleaned, match.start(), match.end()))

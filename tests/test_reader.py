@@ -251,3 +251,17 @@ def test_book_progress_excludes_gutenberg_boilerplate():
     progress = _book_progress(raw)
     assert progress.label(progress.start + 5) == "50%"
     assert progress.label(progress.end) == "100%"
+
+
+def test_local_ocr_model_repairs_only_corroborated_words():
+    from pyread.core.extractor import collect_segments
+
+    raw = "The m0rning came. Model X100 and iso8value remain."
+    segments = collect_segments(raw, 100, reference="morning morning morning")
+    assert segments == [("The morning came. Model X100 and iso8value remain.", 0, len(raw))]
+
+    ambiguous = "The f1le was present."
+    # A competing 'l'/'i' spelling must prevent a correction.
+    segments = collect_segments("The f1at was dated.", 100, reference="fiat fiat fiat flat flat flat")
+    assert segments[0][0] == "The f1at was dated."
+    assert collect_segments(ambiguous, 100)[0][0] == ambiguous
