@@ -64,6 +64,11 @@ Run tests with `uv run pytest`.
 
 Run `uv run pyread --help` or `uv run pyread next --help` for all commands and options.
 
+Search ranks Project Gutenberg editions first. When a matching Internet Archive
+scan is available, it can serve as a fallback when adding the book. You can
+target an edition by ID, for example `uv run pyread search gutenberg:1301` for
+Carlyle’s *The French Revolution*. Downloads check Gutenberg mirrors first.
+
 Catalog and mirror information: [Open Library Search API](https://openlibrary.org/dev/docs/api/search), [Gutendex API](https://gutendex.com/), and [Project Gutenberg mirrors](https://www.gutenberg.org/help/mirroring.html).
 
 Reading stats include time spent with the interactive reader open. Older sessions retain their page counts, with no recorded duration.

@@ -6,6 +6,8 @@ from pyread.core import fetcher
 class Response:
     def __init__(self, data=None, text="", status=200):
         self.data, self.text, self.status_code = data, text, status
+        self.headers = {"Content-Type": "text/plain"}
+        self.content = text.encode()
 
     def json(self):
         return self.data
@@ -43,6 +45,7 @@ def test_search_combines_catalogs_and_tolerates_outage(monkeypatch):
         {"title": "Frankenstein", "author": "Shelley, Mary", "identifiers": ["gutenberg:84"]},
         {"title": "Another", "author": "A. Writer", "identifiers": ["gutenberg:123"]}])
     assert [b["title"] for b in fetcher.search_books("fiction")] == ["Frankenstein", "Another"]
+    assert fetcher.search_books("fiction", limit=1)[0]["identifiers"] == ["gutenberg:84", "ia"]
     def unavailable(q, n, language):
         raise requests.ConnectionError("offline")
     monkeypatch.setattr(fetcher, "_search_open_library", unavailable)
@@ -118,3 +121,13 @@ def test_availability_rejects_html_and_uses_working_mirror(monkeypatch):
     monkeypatch.setattr(fetcher.requests, "get", get)
     assert fetcher.available_identifier(["gutenberg:1342"], "en") == "gutenberg:1342"
     assert len(calls) == 2
+
+
+def test_direct_gutenberg_id_can_be_checked_when_catalog_is_down(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise requests.ConnectionError("catalog offline")
+
+    monkeypatch.setattr(fetcher.requests, "get", unavailable)
+    result = fetcher.search_books("gutenberg:1301")
+    assert result[0]["identifiers"] == ["gutenberg:1301"]
+    assert result[0]["source"] == "Gutenberg"

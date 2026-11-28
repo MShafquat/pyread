@@ -1,6 +1,7 @@
-"""Search Open Library and retrieve public OCR from the Internet Archive."""
+"""Discover public books and prefer downloadable Project Gutenberg editions."""
 
 from urllib.parse import quote, urlparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 import re
 
@@ -134,16 +135,32 @@ def _search_gutenberg(query: str, limit: int, language: str = "en") -> list[dict
 
 def search_books(subject: str, limit: int = 10, language: str = "en", *,
                  parallel: bool = True) -> list[dict]:
-    """Search independent catalogs and interleave results without duplicate works."""
+    """Prefer Gutenberg editions and retain matching Archive scans as fallbacks."""
     if language not in ("en", "any"):
         raise ValueError("Language must be en or any")
+    direct = re.fullmatch(r"gutenberg:([1-9][0-9]*)", subject.strip(), re.IGNORECASE)
+    if direct:
+        number = direct[1]
+        try:
+            response = requests.get(f"{GUTENDEX_URL}/{number}", headers=HEADERS, timeout=6)
+            response.raise_for_status()
+            book = response.json()
+        except (requests.RequestException, ValueError):
+            # An explicit ID can still be checked and read directly from a mirror.
+            book = {}
+        authors = book.get("authors") or []
+        return [{"title": book.get("title") or f"Gutenberg eBook #{number}",
+                 "author": authors[0].get("name", "Unknown") if authors else "Unknown",
+                 "identifiers": [f"gutenberg:{number}"], "source": "Gutenberg",
+                 "description": _description_value(book.get("summaries"))}]
+
     def query(search):
         try:
             return search(subject, limit, language), None
         except (requests.RequestException, ValueError) as error:
             return [], error
 
-    providers = (_search_open_library, _search_gutenberg)
+    providers = (_search_gutenberg, _search_open_library)
     if parallel:
         with ThreadPoolExecutor(max_workers=2) as executor:
             responses = list(executor.map(query, providers))
@@ -153,71 +170,90 @@ def search_books(subject: str, limit: int = 10, language: str = "en", *,
     errors = [error for _, error in responses if error is not None]
     if not any(catalogs) and errors:
         raise requests.RequestException("A book catalog was unavailable and no results were found") from errors[-1]
-    seen = set()
-    results = []
-    for index in range(max(map(len, catalogs), default=0)):
-        for catalog in catalogs:
-            if index >= len(catalog):
-                continue
-            book = catalog[index]
-            # Normalize author order so catalog-specific name formatting does not duplicate works.
+    works = {}
+    for catalog in catalogs:
+        for book in catalog:
             title = " ".join(re.findall(r"\w+", book["title"].casefold()))
             author = tuple(sorted(re.findall(r"\w+", book["author"].casefold())))
-            key = (title, author)
-            if not title or key in seen:
+            if not title:
                 continue
-            seen.add(key)
-            results.append(book)
-            if len(results) >= limit:
-                return results
-    return results
+            key = (title, author)
+            if key not in works:
+                works[key] = dict(book, identifiers=list(book["identifiers"]))
+                continue
+            preferred = works[key]
+            preferred["identifiers"] = list(dict.fromkeys(
+                preferred["identifiers"] + book["identifiers"]
+            ))
+            if not preferred.get("work_key") and book.get("work_key"):
+                preferred["work_key"] = book["work_key"]
+    return list(works.values())[:limit]
 
 
-def _gutenberg_text(identifier: str) -> str:
-    number = identifier.removeprefix("gutenberg:")
-    if not number.isascii() or not number.isdigit():
-        raise ValueError("Invalid Gutenberg book identifier")
-    # Generated UTF-8 files can be fetched without relying on the catalog.
-    error = None
-    for mirror in GUTENBERG_MIRRORS:
-        try:
-            response = requests.get(f"{mirror}/cache/epub/{number}/pg{number}.txt",
-                                    headers=HEADERS, timeout=10)
-            response.raise_for_status()
-            if response.text.strip():
-                return response.text
-        except requests.RequestException as exc:
-            error = exc
+def _gutenberg_urls(number: str) -> Iterator[str]:
+    """Try known mirror paths before asking the catalog for alternate file names."""
+    parent = "/".join((*number[:-1], number))
+    paths = [
+        f"/cache/epub/{number}/pg{number}.txt",
+        f"/{parent}/{number}-0.txt",
+        f"/{parent}/{number}.txt",
+    ]
+    utf8_mirrors = (
+        f"https://mirror.csclub.uwaterloo.ca/gutenberg/{parent}/{number}-0.txt",
+        f"https://readingroo.ms/{parent}/{number}-0.txt",
+    )
+    seen = set(utf8_mirrors)
+    yield from utf8_mirrors
+    for path in paths:
+        for mirror in GUTENBERG_MIRRORS:
+            url = mirror + path
+            seen.add(url)
+            yield url
+
     try:
-        response = requests.get(f"{GUTENDEX_URL}/{number}", headers=HEADERS, timeout=8)
+        response = requests.get(f"{GUTENDEX_URL}/{number}", headers=HEADERS, timeout=6)
         response.raise_for_status()
-    except requests.RequestException:
-        if error:
-            raise error
-        raise
-    formats = response.json().get("formats", {})
+        formats = response.json().get("formats", {})
+    except (requests.RequestException, ValueError):
+        return
     candidates = [(mime, url) for mime, url in formats.items() if mime.startswith("text/plain")]
-    candidates.sort(key=lambda item: ("utf-8" not in item[0].lower(), "charset" not in item[0].lower()))
+    candidates.sort(key=lambda item: "utf-8" not in item[0].lower())
     for _, url in candidates:
         parsed = urlparse(url)
         if parsed.hostname not in ("www.gutenberg.org", "gutenberg.org"):
             continue
         path = parsed.path
         if path.startswith(f"/files/{number}/"):
-            name = path.rsplit("/", 1)[-1]
-            path = "/" + "/".join(number[:-1]) + f"/{number}/{name}"
+            path = f"/{parent}/{path.rsplit('/', 1)[-1]}"
         elif not path.startswith(f"/cache/epub/{number}/"):
             continue
         for mirror in GUTENBERG_MIRRORS:
-            try:
-                text_response = requests.get(mirror + path, headers=HEADERS, timeout=30)
-                text_response.raise_for_status()
-                if text_response.text.strip():
-                    return text_response.text
-            except requests.RequestException as exc:
-                error = exc
-    if error:
-        raise error
+            url = mirror + path
+            if url not in seen:
+                seen.add(url)
+                yield url
+
+
+def _is_plain_text(response) -> bool:
+    return response.headers.get("Content-Type", "").partition(";")[0].strip().lower() == "text/plain"
+
+
+def _gutenberg_text(identifier: str) -> str:
+    number = identifier.removeprefix("gutenberg:")
+    if not re.fullmatch(r"[0-9]+", number):
+        raise ValueError("Invalid Gutenberg book identifier")
+    for url in _gutenberg_urls(number):
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=10)
+            response.raise_for_status()
+            if _is_plain_text(response) and response.text.strip():
+                # Most Gutenberg mirror files are UTF-8 even without a charset header.
+                try:
+                    return response.content.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    return response.text
+        except requests.RequestException:
+            continue
     raise FileNotFoundError(f"No public text found for Gutenberg book {number}")
 
 
@@ -255,13 +291,12 @@ def find_book(subject: str, limit: int = 20) -> dict | None:
 
 def available_identifier(identifiers: list[str], language: str) -> str | None:
     """Return an edition whose text server actually serves plain text."""
-    for identifier in identifiers:
+    for identifier in sorted(identifiers, key=lambda value: not value.startswith("gutenberg:")):
         if identifier.startswith("gutenberg:"):
             number = identifier.removeprefix("gutenberg:")
             if not re.fullmatch(r"[0-9]+", number):
                 continue
-            urls = [f"{mirror}/cache/epub/{number}/pg{number}.txt"
-                    for mirror in GUTENBERG_MIRRORS]
+            urls = _gutenberg_urls(number)
         else:
             try:
                 filename = _public_text_filename(identifier, language)
@@ -274,7 +309,7 @@ def available_identifier(identifiers: list[str], language: str) -> str | None:
         for url in urls:
             try:
                 with requests.get(url, headers=HEADERS, timeout=5, stream=True) as response:
-                    if response.ok and response.headers.get("Content-Type", "").lower().startswith("text/plain"):
+                    if response.ok and _is_plain_text(response):
                         if next(response.iter_content(chunk_size=512), b"").strip():
                             return identifier
             except requests.RequestException:

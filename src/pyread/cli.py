@@ -896,7 +896,8 @@ def _add_search_results(results: list[dict], query: str, kind: str, language: st
             identifiers = executor.map(
                 lambda book: available_identifier(book["identifiers"], language), results
             )
-            results = [dict(book, available_id=identifier)
+            results = [dict(book, available_id=identifier,
+                            source="Gutenberg" if identifier.startswith("gutenberg:") else "Internet Archive")
                        for book, identifier in zip(results, identifiers) if identifier]
     if not results:
         console.print("No downloadable books could be verified. Try another search.")
