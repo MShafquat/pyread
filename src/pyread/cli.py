@@ -30,6 +30,7 @@ from pyread.terminal import key_reader
 from pyread.core.budget import target_words
 from pyread.core.cache import cached_text, read_cached_text
 from pyread.core.timer import ReadingTimer
+from pyread.core.text_model import SAMPLE_SIZE, clean_segments
 from pyread.core.extractor import book_text_end, collect_segments, strip_front_matter
 from pyread.core.fetcher import (
     book_description,
@@ -558,26 +559,38 @@ class BookProgress:
     start: int
     end: int
 
-    def label(self, offset: int) -> str:
+    def fraction(self, offset: int) -> float:
         length = self.end - self.start
         if length <= 0:
-            return "0%"
-        return f"{min(100, max(0, (offset - self.start) * 100 // length))}%"
+            return 0.0
+        return min(1.0, max(0.0, (offset - self.start) / length))
+
+    def label(self, offset: int) -> str:
+        length = self.end - self.start
+        percent = (offset - self.start) * 100 // length if length > 0 else 0
+        return f"{min(100, max(0, percent))}%"
 
 
 def _book_progress(text: str) -> BookProgress:
     return BookProgress(strip_front_matter(text)[1], book_text_end(text))
 
 
-def _saved_book_labels(books: list[dict]) -> dict[int, str]:
+def _saved_book_labels(books: list[dict]) -> tuple[dict[int, str], str | None]:
     labels = {}
+    closest = None
+    best_fraction = 0.0
     for book in books:
         text = read_cached_text(state.DB_PATH.parent / "books", book["identifier"])
-        progress = _book_progress(text).label(book["offset"]) if text else (
+        edition = _book_progress(text) if text else None
+        progress = edition.label(book["offset"]) if edition else (
             "Not started" if not book["offset"] else "Progress unavailable"
         )
         labels[book["id"]] = f"{book['title']} · {progress}"
-    return labels
+        fraction = edition.fraction(book["offset"]) if edition else 0.0
+        if best_fraction < fraction < 1:
+            closest = labels[book["id"]]
+            best_fraction = fraction
+    return labels, closest
 
 
 def _stats_highlights(stats: list[dict]) -> list[str]:
@@ -611,7 +624,7 @@ def _home() -> None:
         first_launch = False
         empty_prompted = not books
         last = state.last_read()
-        labels = _saved_book_labels(books)
+        labels, closest = _saved_book_labels(books)
         rows = []
         if last:
             rows.append((f"Continue · {labels.get(last['id'], last['title'])}", "continue"))
@@ -629,6 +642,8 @@ def _home() -> None:
         width, height = _terminal_size()
         banner = HOME_BANNER if width >= max(map(len, HOME_BANNER)) and height >= 19 else ("PYREAD",)
         highlights = tuple(_stats_highlights(stats))
+        if closest:
+            highlights += (f"Closest to finishing · {closest}",)
         quote = _quote_header(featured) if featured else ()
         def show_ready():
             nonlocal featured, awaiting
@@ -973,6 +988,7 @@ def next_command(
         help="Alert after this many minutes while reading interactively."),
     no_pager: bool = typer.Option(False, "--no-pager",
                                    help="Print excerpt and exit (no interactive reader)."),
+    clean_text: bool = typer.Option(True, "--clean-text/--no-clean-text", help="Use the built-in text model to fix broken spacing."),
 ) -> None:
     """Fetch the next excerpt from your pool."""
     if book_id is not None and continue_last:
@@ -1016,7 +1032,10 @@ def next_command(
     start = max(book["offset"], progress.start)
     text = raw_text[start:]
 
-    segments = collect_segments(text, target, reference=raw_text)
+    segments = collect_segments(text, target)
+    if clean_text is not False and segments:
+        sample_start = max(progress.start, start - SAMPLE_SIZE // 4)
+        segments = clean_segments(segments, raw_text[sample_start:sample_start + SAMPLE_SIZE])
     excerpt = "\n\n".join(segment[0] for segment in segments)
     chars = segments[-1][2] if segments else 0
     if not excerpt:

@@ -2,8 +2,11 @@
 
 import re
 
-from pyread.core.ocr_model import OCRModel
 
+_RUNNING_HEAD = re.compile(
+    r"\d{1,4}[ \t]+[A-Z][A-Z .,'’&–—-]+[ \t]+"
+    r"\[[ \t]*(?i:bk|book|ch|chap)\.[^\n]*"
+)
 
 def strip_front_matter(text: str) -> tuple[str, int]:
     """Return the text after likely front matter and its original offset."""
@@ -54,7 +57,9 @@ def _clean_block(block: str) -> str:
     lines = []
     for line in block.splitlines():
         line = line.strip()
-        if not line or not any(char.isalnum() for char in line) or re.fullmatch(r"(?:\[\d+\]|\d{1,3})", line):
+        if (not line or _RUNNING_HEAD.fullmatch(line)
+                or not any(char.isalnum() for char in line)
+                or re.fullmatch(r"(?:\[\d+\]|\d{1,3})", line)):
             continue
         lines.append(re.sub(r"\s*\[\d+\]\s*", " ", line))
     cleaned = re.sub(r"\s+", " ", " ".join(lines)).strip()
@@ -69,20 +74,30 @@ def book_text_end(text: str) -> int:
     return len(text[:end].rstrip())
 
 
-def collect_segments(text: str, target: int, *, reference: str | None = None) -> list[tuple[str, int, int]]:
+def collect_segments(text: str, target: int) -> list[tuple[str, int, int]]:
     """Return cleaned blocks with their start and end offsets in *text*."""
     text = text[:book_text_end(text)]
-    model = OCRModel((reference if reference is not None else text)[:500_000])
     segments = []
     words = 0
+    header_gap = False
     for match in re.finditer(r"\S[\s\S]*?(?=\r?\n\s*\r?\n|\Z)", text):
-        cleaned = model.clean(_clean_block(match.group()))
+        block = match.group()
+        if _RUNNING_HEAD.fullmatch(block.strip()):
+            header_gap = True
+            continue
+        cleaned = _clean_block(block)
         if not cleaned:
             continue
-        segments.append((cleaned, match.start(), match.end()))
-        words += len(cleaned.split())
-        if words >= target:
+        if (header_gap and segments and cleaned[0].islower()
+                and not segments[-1][0].endswith((".", "!", "?", "”", '"'))):
+            previous, start, _ = segments[-1]
+            segments[-1] = (previous + " " + cleaned, start, match.end())
+        elif words >= target and segments:
             break
+        else:
+            segments.append((cleaned, match.start(), match.end()))
+        header_gap = False
+        words += len(cleaned.split())
     return segments
 
 

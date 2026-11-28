@@ -253,15 +253,46 @@ def test_book_progress_excludes_gutenberg_boilerplate():
     assert progress.label(progress.end) == "100%"
 
 
-def test_local_ocr_model_repairs_only_corroborated_words():
+def test_language_model_applies_supported_spacing_edits_without_moving_bookmarks():
+    from pyread.core.text_model import clean_segments
+
+    segments = [
+        ("The morn ing with birds singingnear home.", 10, 50),
+        ("Model X100 and familiar words stay intact.", 52, 100),
+    ]
+    reference = ("The morning was quiet. Birds were singing near home. " * 5)
+    assert clean_segments(segments, reference) == [
+        ("The morning with birds singing near home.", 10, 50), segments[1],
+    ]
+
+
+def test_closest_to_finishing_excludes_complete_and_unstarted_books(tmp_path, monkeypatch):
+    from pyread import cli, state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(cli, "read_cached_text", lambda *_: "x" * 100)
+    books = [{"id": i, "identifier": str(i), "title": title, "offset": offset}
+             for i, (title, offset) in enumerate([("Done", 100), ("Later", 0), ("Early", 40), ("Near", 85)])]
+    labels, closest = cli._saved_book_labels(books)
+    assert closest == "Near · 85%"
+    assert labels[0] == "Done · 100%"
+
+
+def test_running_head_is_removed_and_interrupted_prose_rejoined():
     from pyread.core.extractor import collect_segments
 
-    raw = "The m0rning came. Model X100 and iso8value remain."
-    segments = collect_segments(raw, 100, reference="morning morning morning")
-    assert segments == [("The morning came. Model X100 and iso8value remain.", 0, len(raw))]
+    raw = ("They carried the leaden Virgin\n\n"
+           "10 DEATH OP LOUIS XV. [bk. I. CH. ll.\n\n"
+           "in their hatband.\n\n"
+           "CHAPTER III. A real heading.")
+    segments = collect_segments(raw, 2)
+    assert segments == [("They carried the leaden Virgin in their hatband.",
+                         0, raw.index("\n\nCHAPTER"))]
+    assert collect_segments(raw, 100)[-1][0] == "CHAPTER III. A real heading."
 
-    ambiguous = "The f1le was present."
-    # A competing 'l'/'i' spelling must prevent a correction.
-    segments = collect_segments("The f1at was dated.", 100, reference="fiat fiat fiat flat flat flat")
-    assert segments[0][0] == "The f1at was dated."
-    assert collect_segments(ambiguous, 100)[0][0] == ambiguous
+
+def test_model_joins_symbol_interrupted_words_when_supported():
+    from pyread.core.text_model import TextModel
+
+    model = TextModel("forethought " * 5)
+    assert model.clean("With fore> thought; value> limit.") == "With forethought; value> limit."
