@@ -296,3 +296,21 @@ def test_model_joins_symbol_interrupted_words_when_supported():
 
     model = TextModel("forethought " * 5)
     assert model.clean("With fore> thought; value> limit.") == "With forethought; value> limit."
+
+
+def test_running_head_with_ocr_page_number_is_removed():
+    raw = ("They carried the leaden Virgin\n\n"
+           "la DEATH OF LOUIS XV. [bK. I. CH. II.\n\n"
+           "in their hatband.\n\n"
+           "la DEATH OF LOUIS XV.")
+    excerpt, _ = collect_until(raw, 100)
+    assert excerpt == "They carried the leaden Virgin in their hatband.\n\nla DEATH OF LOUIS XV."
+
+
+def test_date_running_heads_and_stray_carets_are_removed():
+    raw = ("It was ^hurled forth into history.\n\n1774] VIATICUM 15\n\n"
+           "1788] LOMENIE'S DEATH-THROES 99\n\n"
+           "In such a France, the formula x^2 still appears.")
+    excerpt, _ = collect_until(raw, 100)
+    assert excerpt == ("It was hurled forth into history.\n\n"
+                       "In such a France, the formula x^2 still appears.")

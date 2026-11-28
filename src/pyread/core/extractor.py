@@ -3,10 +3,15 @@
 import re
 
 
+# Facing pages can use either a book/chapter marker or a date and page number.
+_PAGE_NUMBER = r"(?:[0-9Il|Oo]{1,4}|[1Il][aAzZ])"
+_HEADER_TITLE = r"[A-Z][A-Z .,'’&–—-]+"
 _RUNNING_HEAD = re.compile(
-    r"\d{1,4}[ \t]+[A-Z][A-Z .,'’&–—-]+[ \t]+"
-    r"\[[ \t]*(?i:bk|book|ch|chap)\.[^\n]*"
+    rf"(?:{_PAGE_NUMBER}[ \t]+{_HEADER_TITLE}[ \t]+"
+    rf"\[[ \t]*(?i:bk|book|ch|chap)\.[^\n]*"
+    rf"|[12][0-9]{{3}}\][ \t]+{_HEADER_TITLE}[ \t]+{_PAGE_NUMBER})"
 )
+
 
 def strip_front_matter(text: str) -> tuple[str, int]:
     """Return the text after likely front matter and its original offset."""
@@ -53,6 +58,7 @@ def _clean_block(block: str) -> str:
     block = re.sub(r"(?<!\S)(?:[|¦©®]+[ \t]*)+[)»]+(?=\s|$)", " ", block)
     block = re.sub(r"(?<!\S)(?:[|¦]+|[|¦«»©®�]{2,})(?!\S)", " ", block)
     block = block.replace("�", "")
+    block = re.sub(r"(?<!\S)\^(?=[A-Za-z]{3,}\b)", "", block)
     block = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1\2", block)
     lines = []
     for line in block.splitlines():
