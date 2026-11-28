@@ -1,6 +1,10 @@
 import os
 import random
 import sys
+from time import monotonic
+from contextlib import contextmanager, nullcontext
+from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
 
 import click
 import requests
@@ -19,13 +23,42 @@ from pyread.core.timer import ReadingTimer
 from pyread.core.extractor import collect_segments, strip_front_matter
 from pyread.core.fetcher import (
     book_description,
+    available_identifier,
     fetch_book_text,
-    resolve_public_identifier,
     search_books,
 )
 
 app = typer.Typer(help="A terminal-based reading tool.")
 console = Console()
+
+
+@contextmanager
+def _screen():
+    """Keep one alternate screen open across nested views."""
+    with (nullcontext() if console.is_alt_screen else console.screen()):
+        yield
+
+
+def _wait_to_close(message: str) -> None:
+    console.print(Text(message, style="dim"))
+    try:
+        click.getchar()
+    except (KeyboardInterrupt, EOFError):
+        pass
+
+
+def _fullscreen_command(command):
+    @wraps(command)
+    def run(*args, **kwargs):
+        if (console.is_alt_screen
+                or kwargs.get("no_pager") or not sys.stdin.isatty() or not sys.stdout.isatty()):
+            return command(*args, **kwargs)
+        with _screen():
+            try:
+                return command(*args, **kwargs)
+            finally:
+                _wait_to_close("Press any key to close.")
+    return run
 
 
 # ---------- Pager helpers ----------
@@ -158,14 +191,16 @@ def _preview_lines(value: str, width: int, height: int) -> Text:
 
 def _select_search_results(results: list[dict], query: str) -> list[int]:
     """Choose results with keys on a terminal, or numbered input when piped."""
+    suggested = any("category" in book for book in results)
+    title = "Suggested books" if suggested else f"Results for {query!r}"
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        table = Table(title=Text(f"Results for {query!r}"))
+        table = Table(title=Text(title))
         table.add_column("#", justify="right")
         table.add_column("Title")
         table.add_column("Author")
-        table.add_column("Source")
+        table.add_column("Category" if suggested else "Source")
         for index, result in enumerate(results, 1):
-            table.add_row(str(index), Text(result["title"]), Text(result["author"]), result.get("source", "Archive"))
+            table.add_row(str(index), Text(result["title"]), Text(result["author"]), result.get("category", result.get("source", "Archive")))
         console.print(table)
         raw = Prompt.ask("Numbers to add, comma-separated (or q to cancel)", default="q")
         if raw.strip().lower() == "q":
@@ -187,19 +222,19 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
         page_size = max(1, min(8, terminal_height - 10 - detail_lines))
         start = (cursor // page_size) * page_size
         console.clear()
-        table = Table(title=Text(f"Results for {query!r} ({cursor + 1}/{len(results)})"),
+        table = Table(title=Text(f"{title} ({cursor + 1}/{len(results)})"),
                       expand=True)
         table.add_column("", width=2, no_wrap=True)
         table.add_column("", width=3, no_wrap=True)
         table.add_column("Title", overflow="ellipsis", no_wrap=True)
         table.add_column("Author", overflow="ellipsis", no_wrap=True)
-        table.add_column("Source", overflow="ellipsis", no_wrap=True)
+        table.add_column("Category" if suggested else "Source", overflow="ellipsis", no_wrap=True)
         for index in range(start, min(start + page_size, len(results))):
             result = results[index]
             table.add_row("›" if index == cursor else " ",
                           Text("[x]" if index in selected else "[ ]"),
                           Text(result["title"]), Text(result["author"]),
-                          Text(result.get("source", "Archive")),
+                          Text(result.get("category", result.get("source", "Archive"))),
                           style="bold black on cyan" if index == cursor else None)
         console.print(table)
         if detail_lines:
@@ -256,7 +291,7 @@ CATEGORY_CHOICES = (
 
 def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0) -> str | None:
     """Choose a row immediately with arrows and Enter, restoring the shell on exit."""
-    with console.screen():
+    with _screen():
         while True:
             width, height = _terminal_size()
             visible = max(1, height - 5)
@@ -325,6 +360,30 @@ def _setup_preferences() -> None:
             categories.symmetric_difference_update({action.removeprefix("category:")})
 
 
+def _reading_time(seconds: int | None) -> str:
+    if seconds is None:
+        return "Time unavailable"
+    minutes, remainder = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {remainder:02d}s"
+    return f"{minutes}m {remainder:02d}s" if minutes else f"{remainder}s"
+
+
+def _stats_highlights(stats: list[dict]) -> list[str]:
+    if not stats:
+        return []
+    measured = [row for row in stats if row["seconds"] is not None]
+    lines = [
+        f"Recorded reading time · {_reading_time(sum(row['seconds'] for row in measured) if measured else None)}",
+        f"{len(stats)} books opened · {sum(row['pages'] for row in stats):,} pages read",
+    ]
+    if measured:
+        favorite = max(measured, key=lambda row: row["seconds"])
+        lines.append(f"Most time spent · {favorite['title']} ({_reading_time(favorite['seconds'])})")
+    return lines
+
+
 def _home() -> None:
     if state.get_setting("setup_complete") == "no":
         _setup_preferences()
@@ -339,6 +398,8 @@ def _home() -> None:
         rows.extend((f"{book['title']} · {pages.get(book['identifier'], 0)} pages", str(book["id"]))
                     for book in books)
         rows.append(("Search for books", "search"))
+        if books:
+            rows.append(("Remove a book", "remove"))
         if state.get_setting("categories"):
             rows.append(("Random book suggestions", "suggest"))
         rows.extend([("Reading stats", "stats"), ("Settings", "settings"), ("Quit", "quit")])
@@ -348,14 +409,23 @@ def _home() -> None:
         if action == "settings":
             _setup_preferences()
             continue
+        if action == "remove":
+            selected = _menu("Remove a book", [(book["title"], str(book["id"])) for book in books])
+            if selected is not None:
+                book = next(book for book in books if str(book["id"]) == selected)
+                if _menu(f"Remove {book['title']}?", [("Keep book", "keep"), ("Remove book", "remove")]) == "remove":
+                    state.remove_book(book["id"])
+            continue
         if action == "stats":
             stats = state.reading_stats()
             _menu("Reading stats", [
-                *((f"{row['title']} · {row['pages']} pages · {row['sessions']} sessions", "back")
+                *((line, "back") for line in _stats_highlights(stats)),
+                *((f"{row['title']} · {row['pages']} pages · {row['sessions']} sessions · {_reading_time(row['seconds'])}", "back")
                   for row in stats),
                 ("Back to library" if stats else "No pages recorded yet · Back", "back"),
             ])
             continue
+        console.clear()
         try:
             if action == "suggest":
                 suggest_cmd(category=None, kind="nonfiction")
@@ -368,11 +438,7 @@ def _home() -> None:
                              12, None, False)
         except typer.Exit:
             pass
-        console.print("[dim]Press any key to return to the library.[/dim]")
-        try:
-            click.getchar()
-        except (KeyboardInterrupt, EOFError):
-            return
+        _wait_to_close("Press any key to return to the library.")
 
 
 @app.callback(invoke_without_command=True)
@@ -380,12 +446,14 @@ def launch(ctx: typer.Context) -> None:
     """Open the keyboard-driven library when started without a command."""
     if ctx.invoked_subcommand is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
-            _home()
+            with _screen():
+                _home()
         else:
             console.print(ctx.get_help(), markup=False, highlight=False)
 
 
 @app.command("config")
+@_fullscreen_command
 def config_cmd(
     language: str | None = typer.Option(None, "--language", help="Default search language: en or any."),
     interactive: bool = typer.Option(False, "--interactive", help="Open interactive setup."),
@@ -410,6 +478,7 @@ def config_cmd(
 
 
 @app.command("search")
+@_fullscreen_command
 def search_cmd(
     query: str = typer.Argument(..., help="Subject or genre to search for, such as science fiction."),
     kind: str = typer.Option("nonfiction", help="Reading speed to use: fiction or nonfiction."),
@@ -441,6 +510,7 @@ def search_cmd(
 
 
 @app.command("suggest")
+@_fullscreen_command
 def suggest_cmd(
     category: str | None = typer.Option(None, "--category", help="Use this category for one suggestion list."),
     kind: str = typer.Option("nonfiction", help="Reading speed to use: fiction or nonfiction."),
@@ -456,44 +526,70 @@ def suggest_cmd(
     if state.count() >= state.MAX_POOL_SIZE:
         console.print("[yellow]Your reading pool is full. Remove a book before adding suggestions.[/yellow]")
         return
-    topic = random.choice(categories)
     language = state.get_setting("language")
-    try:
-        with console.status(Text(f"Finding suggestions for {topic}…")):
-            candidates = search_books(topic, limit=30, language=language)
-    except requests.RequestException as error:
-        console.print(Text(f"Suggestions unavailable: {error}", style="red"))
-        raise typer.Exit(1) from error
     owned = {book["identifier"] for book in state.list_books()}
-    candidates = [book for book in candidates if owned.isdisjoint(book["identifiers"])]
-    if not candidates:
-        console.print(Text(f"No new suggestions found for {topic}."))
+    topics = list(dict.fromkeys(categories))
+    random.shuffle(topics)
+    suggestions = []
+
+    with console.status("Finding books across your categories…"):
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            searches = [(topic, executor.submit(search_books, topic, limit=30, language=language))
+                        for topic in topics]
+            groups = []
+            for topic, future in searches:
+                try:
+                    books = future.result()
+                except requests.RequestException:
+                    continue
+                random.shuffle(books)
+                groups.append((topic, iter(books)))
+
+        while groups and len(suggestions) < 8:
+            remaining = []
+            for topic, books in groups:
+                for book in books:
+                    if owned.isdisjoint(book["identifiers"]):
+                        suggestions.append(dict(book, category=topic))
+                        owned.update(book["identifiers"])
+                        remaining.append((topic, books))
+                        break
+                if len(suggestions) == 8:
+                    break
+            groups = remaining
+
+    if not suggestions:
+        console.print("No new suggestions available. Try again or change your categories.")
         return
-    _add_search_results(random.sample(candidates, min(8, len(candidates))), topic, kind, language)
+    _add_search_results(suggestions, "Suggested books", kind, language)
 
 
 def _add_search_results(results: list[dict], query: str, kind: str, language: str) -> None:
+    with console.status("Checking which books have downloadable text…"):
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            identifiers = executor.map(
+                lambda book: available_identifier(book["identifiers"], language), results
+            )
+            results = [dict(book, available_id=identifier)
+                       for book, identifier in zip(results, identifiers) if identifier]
+    if not results:
+        console.print("No downloadable books could be verified. Try another search.")
+        return
     if sys.stdin.isatty() and sys.stdout.isatty():
-        with console.screen():
+        with _screen():
             indices = _select_search_results(results, query)
     else:
         indices = _select_search_results(results, query)
+    if sys.stdout.isatty():
+        console.clear()
     if not indices:
         return
     for index in indices:
         result = results[index]
         title = escape(result["title"])
-        with console.status(f"Verifying {title}..."):
-            try:
-                identifier = resolve_public_identifier(result["identifiers"], language=language)
-            except requests.RequestException as e:
-                console.print(f"[red]Verification failed: {escape(str(e))}[/red]")
-                continue
-        if not identifier:
-            console.print(f"[yellow]Skipping {title}: no public text.[/yellow]")
-            continue
+        identifier = result["available_id"]
         if state.add_book(identifier, title=result["title"], author=result["author"],
-                          kind=kind, genre=query):
+                          kind=kind, genre=result.get("category", query)):
             console.print(f"[green]Added:[/green] {title} — {escape(result['author'])}")
         else:
             console.print(f"[yellow]Already in pool or full: {title}[/yellow]")
@@ -503,6 +599,7 @@ def _add_search_results(results: list[dict], query: str, kind: str, language: st
 
 
 @app.command("list")
+@_fullscreen_command
 def list_cmd() -> None:
     """Show your reading pool."""
     books = state.list_books()
@@ -528,6 +625,7 @@ def list_cmd() -> None:
 
 
 @app.command("stats")
+@_fullscreen_command
 def stats_cmd() -> None:
     """Show completed screen pages and reading sessions."""
     stats = state.reading_stats()
@@ -538,14 +636,17 @@ def stats_cmd() -> None:
     table.add_column("Book", style="cyan")
     table.add_column("Pages", justify="right")
     table.add_column("Sessions", justify="right")
+    table.add_column("Reading time", justify="right")
     for row in stats:
-        table.add_row(Text(row["title"]), str(row["pages"]), str(row["sessions"]))
+        table.add_row(Text(row["title"]), str(row["pages"]), str(row["sessions"]), _reading_time(row["seconds"]))
     console.print(table)
-    console.print(f"[bold]Total: {sum(row['pages'] for row in stats):,} screen pages[/bold]")
+    for line in _stats_highlights(stats):
+        console.print(Text(line, style="bold"))
     console.print("[dim]Pages depend on terminal size; printing excerpts does not count pages.[/dim]")
 
 
 @app.command("remove")
+@_fullscreen_command
 def remove_cmd(book_id: int = typer.Argument(..., help="Book ID from pyread list.")) -> None:
     """Remove a book from your pool."""
     if state.remove_book(book_id):
@@ -556,6 +657,7 @@ def remove_cmd(book_id: int = typer.Argument(..., help="Book ID from pyread list
 
 
 @app.command("next")
+@_fullscreen_command
 def next_command(
     minutes: int | None = typer.Option(None, min=1, help="Override the configured excerpt duration."),
     continue_last: bool = typer.Option(False, "--continue", "-c",
@@ -638,14 +740,17 @@ def next_command(
     try:
         # Keep redraws in a dedicated screen so terminal scrollback and the
         # shell prompt cannot move the page away from the visible viewport.
-        with console.screen():
+        with _screen():
+            started = monotonic()
             final_offset, read_to_end, pages_read = _read_interactive(
                 segments, book["title"], chars, timer, page_lines
             )
     finally:
         if timer:
             timer.cancel()
-    state.record_reading(book["id"], start + final_offset, pages_read)
+    state.record_reading(book["id"], start + final_offset, pages_read, int(monotonic() - started))
+    if console.is_alt_screen:
+        console.clear()
 
     if read_to_end:
         console.print(f"[green]Finished this excerpt from {escape(book['title'])} · {pages_read} page(s) read.[/green]")

@@ -247,3 +247,32 @@ def find_book(subject: str, limit: int = 20) -> dict | None:
         if identifier:
             return {"title": book["title"], "author": book["author"], "identifier": identifier}
     return None
+
+
+def available_identifier(identifiers: list[str], language: str) -> str | None:
+    """Return an edition whose text server actually serves plain text."""
+    for identifier in identifiers:
+        if identifier.startswith("gutenberg:"):
+            number = identifier.removeprefix("gutenberg:")
+            if not re.fullmatch(r"[0-9]+", number):
+                continue
+            urls = [f"{mirror}/cache/epub/{number}/pg{number}.txt"
+                    for mirror in GUTENBERG_MIRRORS]
+        else:
+            try:
+                filename = _public_text_filename(identifier, language)
+            except requests.RequestException:
+                continue
+            if not filename:
+                continue
+            urls = [IA_DOWNLOAD_URL.format(identifier=quote(identifier, safe=""),
+                                           filename=quote(filename, safe=""))]
+        for url in urls:
+            try:
+                with requests.get(url, headers=HEADERS, timeout=5, stream=True) as response:
+                    if response.ok and response.headers.get("Content-Type", "").lower().startswith("text/plain"):
+                        if next(response.iter_content(chunk_size=512), b"").strip():
+                            return identifier
+            except requests.RequestException:
+                continue
+    return None

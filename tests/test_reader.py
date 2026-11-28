@@ -213,3 +213,26 @@ def test_printed_excerpt_uses_cache_and_reports_no_raw_offsets(tmp_path, monkeyp
     state.set_offset(1, 0)
     cli.next_command(minutes=1, continue_last=False, book_id=1, page_lines=12,
                      timer_minutes=None, no_pager=True)
+
+
+def test_illustration_list_does_not_become_opening_page():
+    raw = ("FRrontisPiecE—Mary Queen of Scots leaving France. "
+           "The Archbishop of Canterbury and the Danes .\n\n"
+           "The seizure of Guy Fawkes\n\n"
+           "CHAPTER I.\n\nThe story begins here .")
+    content, offset = strip_front_matter(raw)
+    # Scans may duplicate a letter in the frontispiece label.
+    assert content == raw[offset:]
+    assert content.startswith("CHAPTER I.")
+    assert collect_until(content, 100)[0].endswith("The story begins here.")
+
+
+def test_stats_keep_reading_time_for_session_without_completed_pages(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.add_book("book", "Example")
+    state.record_reading(1, 20, 2)
+    state.record_reading(1, 20, 0, 75)
+    row = state.reading_stats()[0]
+    assert (row["pages"], row["sessions"], row["seconds"]) == (2, 2, 75)

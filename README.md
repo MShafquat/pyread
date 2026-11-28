@@ -33,7 +33,7 @@ then choose **Save and return**. Esc discards edits. Open Settings again from
 the library or with `uv run pyread config`. The reading time sets the default
 excerpt length. `pyread next --minutes 10` overrides it for one session.
 
-Run `uv run pyread suggest` to browse a random shortlist from one of your
+Run `uv run pyread suggest` to browse a random shortlist across your
 saved categories. Use `uv run pyread suggest --category history` to pick a
 category for one run. Choose which books to add using the search selector.
 
@@ -63,3 +63,5 @@ Run tests with `uv run pytest`.
 Run `uv run pyread --help` or `uv run pyread next --help` for all commands and options.
 
 Catalog and mirror information: [Open Library Search API](https://openlibrary.org/dev/docs/api/search), [Gutendex API](https://gutendex.com/), and [Project Gutenberg mirrors](https://www.gutenberg.org/help/mirroring.html).
+
+Reading stats include time spent with the interactive reader open. Older sessions retain their page counts, with no recorded duration.

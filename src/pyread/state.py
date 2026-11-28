@@ -35,12 +35,16 @@ CREATE TABLE IF NOT EXISTS reading_sessions (
     book_identifier TEXT NOT NULL,
     title TEXT NOT NULL,
     pages INTEGER NOT NULL DEFAULT 0,
+    seconds INTEGER,
     read_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 """
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
+    sessions = {row["name"] for row in conn.execute("PRAGMA table_info(reading_sessions)")}
+    if "seconds" not in sessions:
+        conn.execute("ALTER TABLE reading_sessions ADD COLUMN seconds INTEGER")
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(books)")}
     for col, ddl in (
         ("author",       "ALTER TABLE books ADD COLUMN author TEXT NOT NULL DEFAULT ''"),
@@ -139,7 +143,7 @@ def set_offset(book_id: int, offset: int) -> None:
             (offset, book_id),
         )
 
-def record_reading(book_id: int, offset: int, pages: int) -> None:
+def record_reading(book_id: int, offset: int, pages: int, seconds: int | None = None) -> None:
     """Save a bookmark and record completed interactive pages atomically."""
     with _conn() as c:
         book = c.execute("SELECT identifier, title FROM books WHERE id=?", (book_id,)).fetchone()
@@ -149,9 +153,9 @@ def record_reading(book_id: int, offset: int, pages: int) -> None:
             "UPDATE books SET offset=?, last_read_at=strftime('%Y-%m-%d %H:%M:%f', 'now') WHERE id=?",
             (offset, book_id),
         )
-        if pages:
-            c.execute("INSERT INTO reading_sessions (book_identifier, title, pages) VALUES (?, ?, ?)",
-                      (book["identifier"], book["title"], pages))
+        if pages or seconds:
+            c.execute("INSERT INTO reading_sessions (book_identifier, title, pages, seconds) VALUES (?, ?, ?, ?)",
+                      (book["identifier"], book["title"], pages, seconds))
 
 
 def cached_pages(segments: list[tuple[str, int, int]], width: int, height: int,
@@ -181,7 +185,7 @@ def reading_stats() -> list[dict]:
     """Summarize completed screen pages, including books removed from the pool."""
     with _conn() as c:
         rows = c.execute(
-            "SELECT book_identifier, title, SUM(pages) AS pages, COUNT(*) AS sessions "
+            "SELECT book_identifier, title, SUM(pages) AS pages, COUNT(*) AS sessions, SUM(seconds) AS seconds "
             "FROM reading_sessions GROUP BY book_identifier ORDER BY pages DESC, title"
         ).fetchall()
     return [dict(row) for row in rows]

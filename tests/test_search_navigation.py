@@ -71,19 +71,20 @@ def test_suggestions_use_saved_preferences_and_exclude_pool(tmp_path, monkeypatc
     from pyread import state
 
     monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
-    state.set_setting("categories", "history")
+    state.set_setting("categories", "history, science")
     state.add_book("owned")
     captured = []
 
     def search(topic, *, limit, language):
-        assert (topic, language) == ("history", "en")
-        return [{"identifiers": ["owned"]}, {"identifiers": ["new"]}]
+        assert topic in {"history", "science"} and language == "en"
+        return [{"identifiers": ["owned"]}, {"identifiers": [topic]}]
 
     monkeypatch.setattr(cli, "search_books", search)
     monkeypatch.setattr(cli, "_add_search_results",
                         lambda results, *args: captured.extend(results))
     cli.suggest_cmd(category=None, kind="nonfiction")
-    assert captured == [{"identifiers": ["new"]}]
+    assert {book["category"] for book in captured} == {"history", "science"}
+    assert all("owned" not in book["identifiers"] for book in captured)
 
 
 def test_first_launch_can_skip_setup(tmp_path, monkeypatch):
@@ -137,3 +138,15 @@ def test_menu_arrow_selects_second_row(monkeypatch):
     monkeypatch.setattr(cli.click, "getchar", lambda: next(keys))
     assert cli._menu("Library", [("Book", "book"), ("Settings", "settings")]) == "settings"
     assert "› Settings" in output.getvalue()
+
+
+def test_nested_views_keep_one_alternate_screen(monkeypatch):
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, force_terminal=True))
+    with cli._screen():
+        with cli._screen():
+            assert cli.console.is_alt_screen
+        assert cli.console.is_alt_screen
+    assert not cli.console.is_alt_screen
+    assert output.getvalue().count("\x1b[?1049h") == 1
+    assert output.getvalue().count("\x1b[?1049l") == 1

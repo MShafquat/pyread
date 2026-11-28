@@ -99,3 +99,22 @@ def test_public_scan_language_is_checked_when_known(monkeypatch):
     monkeypatch.setattr(fetcher.requests, "get", get)
     assert not fetcher.is_text_public("book", "en")
     assert fetcher.is_text_public("book", "any")
+
+
+def test_availability_rejects_html_and_uses_working_mirror(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        content_type = "text/html" if len(calls) == 1 else "text/plain; charset=utf-8"
+        return nullcontext(SimpleNamespace(
+            ok=True, headers={"Content-Type": content_type},
+            iter_content=lambda **kwargs: iter([b"Book text"]),
+        ))
+
+    monkeypatch.setattr(fetcher.requests, "get", get)
+    assert fetcher.available_identifier(["gutenberg:1342"], "en") == "gutenberg:1342"
+    assert len(calls) == 2

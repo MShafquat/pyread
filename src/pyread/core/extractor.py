@@ -7,8 +7,22 @@ def strip_front_matter(text: str) -> tuple[str, int]:
     """Return the text after likely front matter and its original offset."""
     marker = re.search(r"^\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$",
                        text, re.MULTILINE | re.IGNORECASE)
+    start = marker.end() if marker else 0
+    opening = text[start:start + 30000]
+    illustration = re.search(
+        r"^[ \t]*(?:fr+ontispiece\b|(?:list of )?(?:illustrations|plates)[ \t]*$)",
+        opening, re.MULTILINE | re.IGNORECASE,
+    )
+    if illustration:
+        # A chapter heading on its own line distinguishes the body from caption entries.
+        body = re.search(
+            r"^[ \t]*chapter[ \t]+(?:[ivxlcdm]+|[0-9]+)[. \t]*\r?$",
+            opening[illustration.end():], re.MULTILINE | re.IGNORECASE,
+        )
+        if body:
+            start += illustration.end() + body.start()
+            return text[start:], start
     if marker:
-        start = marker.end()
         while start < len(text) and text[start] in "\r\n":
             start += 1
         return text[start:], start
@@ -35,7 +49,8 @@ def _clean_block(block: str) -> str:
         if not line or re.fullmatch(r"(?:\[\d+\]|\d{1,3})", line):
             continue
         lines.append(re.sub(r"\s*\[\d+\]\s*", " ", line))
-    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+    cleaned = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
 
 
 def collect_segments(text: str, target: int) -> list[tuple[str, int, int]]:
