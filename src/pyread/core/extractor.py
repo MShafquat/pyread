@@ -1,93 +1,56 @@
+"""Extract readable passages while retaining positions in the original OCR text."""
+
 import re
 
 
-def _is_ocr_noise(line: str) -> bool:
-    """True if a line looks like a garbled running head or page marker."""
-    if "^" in line:                    # caret noise → OCR garbage
-        return True
-    if re.fullmatch(r"\[\d+\]", line): # pure page number line
-        return True
-    return False
-
-def strip_front_matter(text: str) -> str:
-    """Slice away scanner/library front matter before the actual book."""
-    for pattern in (
-        r'^\s*CHAPTER\s+(?:[IVXLCDM]+|\d+)\b',
-        r'^\s*Chapter\s+(?:[IVXLCDM]+|\d+)\b',
-        r'^\s*BOOK\s+(?:[IVXLCDM]+|\d+)\b',
-        r'^\s*PART\s+(?:[IVXLCDM]+|\d+)\b',
-    ):
-        m = re.search(pattern, text, re.MULTILINE)
-        if m:
-            return text[m.start():]
-
-    # Fallback: skip to the first block that reads like prose.
-    blocks = re.split(r'\n\s*\n', text)
-    for i, block in enumerate(blocks):
+def strip_front_matter(text: str) -> tuple[str, int]:
+    """Return the text after likely front matter and its original offset."""
+    heading = re.search(
+        r"^[ \t]*(?:CHAPTER|BOOK|PART)\s+(?:[IVXLCDM]+|\d+)\b",
+        text, re.MULTILINE | re.IGNORECASE,
+    )
+    for match in re.finditer(r"\S[\s\S]*?(?=\n\s*\n|\Z)", text):
+        block = match.group()
         letters = [c for c in block if c.isalpha()]
-        if len(letters) < 100:
+        if len(letters) >= 100 and sum(c.islower() for c in letters) / len(letters) > 0.6 and block.count('.') >= 2:
+            return text[match.start():], match.start()
+    if heading:
+        return text[heading.start():], heading.start()
+    return text, 0
+
+
+def _clean_block(block: str) -> str:
+    block = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1\2", block)
+    lines = []
+    for line in block.splitlines():
+        line = line.strip()
+        if not line or re.fullmatch(r"(?:\[\d+\]|\d{1,3})", line):
             continue
-        lower_ratio = sum(1 for c in letters if c.islower()) / len(letters)
-        if lower_ratio > 0.6 and block.count(".") >= 2:
-            return "\n\n".join(blocks[i:])
-    return text
+        lines.append(re.sub(r"\s*\[\d+\]\s*", " ", line))
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
 
-def paragraphs(text: str) -> list[str]:
-    text = strip_front_matter(text)
-    """Split OCR text into readable paragraph blocks, filtering noise."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
 
-    # De-hyphenate across line breaks, tolerating whitespace: "wretched- \nness"
-    text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", text)
-
-    # Filter line-by-line BEFORE joining, so garbage doesn't get welded in.
-    kept: list[str] = []
-    for raw in text.split("\n"):
-        s = raw.strip()
-        if not s:
-            kept.append("")            # preserve paragraph break
-            continue
-        if _is_ocr_noise(s):
-            continue                   # drop garbage line entirely
-        # Strip inline page markers like " [37] "
-        s = re.sub(r"\s*\[\d+\]\s*", " ", s).strip()
-        if s:
-            kept.append(s)
-    text = "\n".join(kept)
-
-    # Join single newlines (visual line wraps) but keep blank-line breaks.
-    text = re.sub(r"(?<!\n)\n(?!\n)", " ", text)
-    text = re.sub(r"[ \t]+", " ", text)
-
-    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
-
-    # Merge blocks that don't end at a sentence boundary (page breaks).
-    merged: list[str] = []
-    buffer = ""
-    for b in blocks:
-        buffer = (buffer + " " + b).strip() if buffer else b
-        if buffer and buffer[-1] in ".!?\"'":
-            merged.append(buffer)
-            buffer = ""
-    if buffer:
-        merged.append(buffer)
-
-    return [p for p in merged if len(p) > 50]
-
-def collect_until(text: str, target: int) -> tuple[str, int]:
-    """Accumulate paragraphs until `target` words is reached.
-
-    Returns (joined_text, chars_consumed). chars_consumed counts the
-    original text span so a caller can advance a saved offset.
-    """
-    paras = paragraphs(text)
-    out: list[str] = []
+def collect_segments(text: str, target: int) -> list[tuple[str, int, int]]:
+    """Return cleaned blocks with their start and end offsets in *text*."""
+    segments = []
     words = 0
-    chars = 0
-    for p in paras:
-        out.append(p)
-        words += len(p.split())
-        chars += len(p) + 2  # +2 for the "\n\n" join
+    for match in re.finditer(r"\S[\s\S]*?(?=\r?\n\s*\r?\n|\Z)", text):
+        cleaned = _clean_block(match.group())
+        if not cleaned:
+            continue
+        segments.append((cleaned, match.start(), match.end()))
+        words += len(cleaned.split())
         if words >= target:
             break
-    return "\n\n".join(out), chars
+    return segments
+
+
+def paragraphs(text: str) -> list[str]:
+    """Return cleaned OCR paragraphs without removing front matter."""
+    return [segment[0] for segment in collect_segments(text, float('inf'))]
+
+
+def collect_until(text: str, target: int) -> tuple[str, int]:
+    """Return an excerpt and the original character span it consumes."""
+    segments = collect_segments(text, target)
+    return "\n\n".join(s[0] for s in segments), segments[-1][2] if segments else 0
