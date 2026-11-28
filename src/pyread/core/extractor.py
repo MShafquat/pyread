@@ -9,8 +9,31 @@ def _is_ocr_noise(line: str) -> bool:
         return True
     return False
 
+def strip_front_matter(text: str) -> str:
+    """Slice away scanner/library front matter before the actual book."""
+    for pattern in (
+        r'^\s*CHAPTER\s+(?:[IVXLCDM]+|\d+)\b',
+        r'^\s*Chapter\s+(?:[IVXLCDM]+|\d+)\b',
+        r'^\s*BOOK\s+(?:[IVXLCDM]+|\d+)\b',
+        r'^\s*PART\s+(?:[IVXLCDM]+|\d+)\b',
+    ):
+        m = re.search(pattern, text, re.MULTILINE)
+        if m:
+            return text[m.start():]
+
+    # Fallback: skip to the first block that reads like prose.
+    blocks = re.split(r'\n\s*\n', text)
+    for i, block in enumerate(blocks):
+        letters = [c for c in block if c.isalpha()]
+        if len(letters) < 100:
+            continue
+        lower_ratio = sum(1 for c in letters if c.islower()) / len(letters)
+        if lower_ratio > 0.6 and block.count(".") >= 2:
+            return "\n\n".join(blocks[i:])
+    return text
 
 def paragraphs(text: str) -> list[str]:
+    text = strip_front_matter(text)
     """Split OCR text into readable paragraph blocks, filtering noise."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -50,3 +73,21 @@ def paragraphs(text: str) -> list[str]:
         merged.append(buffer)
 
     return [p for p in merged if len(p) > 50]
+
+def collect_until(text: str, target: int) -> tuple[str, int]:
+    """Accumulate paragraphs until `target` words is reached.
+
+    Returns (joined_text, chars_consumed). chars_consumed counts the
+    original text span so a caller can advance a saved offset.
+    """
+    paras = paragraphs(text)
+    out: list[str] = []
+    words = 0
+    chars = 0
+    for p in paras:
+        out.append(p)
+        words += len(p.split())
+        chars += len(p) + 2  # +2 for the "\n\n" join
+        if words >= target:
+            break
+    return "\n\n".join(out), chars
