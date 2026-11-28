@@ -1,3 +1,5 @@
+import hashlib
+import json
 import random
 import sqlite3
 from contextlib import contextmanager
@@ -18,6 +20,15 @@ CREATE TABLE IF NOT EXISTS books (
     offset INTEGER NOT NULL DEFAULT 0,
     added_at TEXT,
     last_read_at TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS page_cache (
+    cache_key TEXT PRIMARY KEY,
+    pages TEXT NOT NULL,
+    used_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
 );
 CREATE TABLE IF NOT EXISTS reading_sessions (
     id INTEGER PRIMARY KEY,
@@ -55,6 +66,30 @@ def _conn() -> Iterator[sqlite3.Connection]:
     finally:
         conn.close()
 
+
+
+DEFAULT_SETTINGS = {"language": "en", "categories": "", "setup_complete": "no"}
+
+
+def get_setting(key: str) -> str:
+    """Return a supported setting, using its default for existing installations."""
+    if key not in DEFAULT_SETTINGS:
+        raise KeyError(key)
+    with _conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else DEFAULT_SETTINGS[key]
+
+
+def set_setting(key: str, value: str) -> None:
+    """Persist a validated setting."""
+    if key not in DEFAULT_SETTINGS:
+        raise KeyError(key)
+    if key == "language" and value not in ("en", "any"):
+        raise ValueError("Language must be 'en' or 'any'.")
+    if key == "setup_complete" and value not in ("yes", "no"):
+        raise ValueError("Setup status must be yes or no.")
+    with _conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
 
 def count() -> int:
     with _conn() as c:
@@ -115,6 +150,29 @@ def record_reading(book_id: int, offset: int, pages: int) -> None:
         if pages:
             c.execute("INSERT INTO reading_sessions (book_identifier, title, pages) VALUES (?, ?, ?)",
                       (book["identifier"], book["title"], pages))
+
+
+def cached_pages(segments: list[tuple[str, int, int]], width: int, height: int,
+                 paginate) -> list[tuple[str, int]]:
+    """Cache recent page layouts, keyed by text, offsets and terminal dimensions."""
+    encoded = json.dumps([1, segments, width, height], ensure_ascii=False).encode("utf-8")
+    key = hashlib.sha256(encoded).hexdigest()
+    with _conn() as c:
+        row = c.execute("SELECT pages FROM page_cache WHERE cache_key=?", (key,)).fetchone()
+        if row:
+            c.execute("UPDATE page_cache SET used_at=strftime('%Y-%m-%d %H:%M:%f', 'now') WHERE cache_key=?", (key,))
+            return [(page, offset) for page, offset in json.loads(row[0])]
+    pages = paginate(segments, width, height)
+    with _conn() as c:
+        c.execute("INSERT OR REPLACE INTO page_cache (cache_key, pages) VALUES (?, ?)",
+                  (key, json.dumps(pages, ensure_ascii=False)))
+        c.execute("DELETE FROM page_cache WHERE cache_key NOT IN "
+                  "(SELECT cache_key FROM page_cache ORDER BY used_at DESC LIMIT 30)")
+    return pages
+
+
+def pages_by_book() -> dict[str, int]:
+    return {row["book_identifier"]: row["pages"] for row in reading_stats()}
 
 
 def reading_stats() -> list[dict]:

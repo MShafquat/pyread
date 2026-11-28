@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 
 import click
@@ -6,17 +7,19 @@ import requests
 import typer
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 
 from pyread import state
 from pyread.core.budget import target_words
+from pyread.core.cache import cached_text
 from pyread.core.timer import ReadingTimer
 from pyread.core.extractor import collect_segments, strip_front_matter
 from pyread.core.fetcher import (
-    fetch_ia_text,
+    book_description,
+    fetch_book_text,
     resolve_public_identifier,
     search_books,
 )
@@ -95,7 +98,7 @@ def _read_interactive(
 ) -> tuple[int, bool, int]:
     """Navigate pages, counting each completed page once per layout."""
     width, height = _page_size(page_lines)
-    pages = _paginate(segments, width, height)
+    pages = state.cached_pages(segments, width, height, _paginate)
     idx = 0
     completed: set[int] = set()
     pages_read = 0
@@ -107,7 +110,7 @@ def _read_interactive(
             completed.clear()
             offset = pages[idx][1]
             width, height = new_width, new_height
-            pages = _paginate(segments, width, height)
+            pages = state.cached_pages(segments, width, height, _paginate)
             idx = next((i for i, page in enumerate(pages) if page[1] >= offset), len(pages) - 1)
         _render_page(pages[idx][0], idx + 1, len(pages), title,
                      timer_expired=bool(timer and timer.expired.is_set()))
@@ -128,6 +131,31 @@ def _read_interactive(
             idx -= 1
 
 
+def _preview_lines(value: str, width: int, height: int) -> Text:
+    """Wrap preview text and mark omitted content without slicing words."""
+    lines: list[list[str]] = [[]]
+    used = 0
+    for word in value.split():
+        cells = Text(word).cell_len
+        if cells > width:
+            word = "…"
+            cells = 1
+        if lines[-1] and used + 1 + cells > width:
+            lines.append([])
+            used = 0
+        used += cells + bool(lines[-1])
+        lines[-1].append(word)
+
+    visible = [" ".join(words) for words in lines[:height]]
+    if len(lines) > height:
+        last_words = lines[height - 1]
+        while last_words and Text(" ".join(last_words) + "…").cell_len > width:
+            last_words.pop()
+        visible[-1] = " ".join(last_words) + "…"
+    # The preview is already wrapped to the panel's inner width.
+    return Text("\n".join(visible), no_wrap=True, overflow="ignore")
+
+
 def _select_search_results(results: list[dict], query: str) -> list[int]:
     """Choose results with keys on a terminal, or numbered input when piped."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -135,8 +163,9 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
         table.add_column("#", justify="right")
         table.add_column("Title")
         table.add_column("Author")
+        table.add_column("Source")
         for index, result in enumerate(results, 1):
-            table.add_row(str(index), Text(result["title"]), Text(result["author"]))
+            table.add_row(str(index), Text(result["title"]), Text(result["author"]), result.get("source", "Archive"))
         console.print(table)
         raw = Prompt.ask("Numbers to add, comma-separated (or q to cancel)", default="q")
         if raw.strip().lower() == "q":
@@ -150,9 +179,12 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
 
     cursor = 0
     selected: set[int] = set()
+    descriptions: dict[int, str] = {}
     while True:
         # Leave room for the title, table borders, controls and the terminal's last row.
-        page_size = max(1, min(8, console.size.height - 8))
+        terminal_width, terminal_height = _terminal_size()
+        detail_lines = min(3, max(0, terminal_height - 11))
+        page_size = max(1, min(8, terminal_height - 10 - detail_lines))
         start = (cursor // page_size) * page_size
         console.clear()
         table = Table(title=Text(f"Results for {query!r} ({cursor + 1}/{len(results)})"),
@@ -161,13 +193,31 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
         table.add_column("", width=3, no_wrap=True)
         table.add_column("Title", overflow="ellipsis", no_wrap=True)
         table.add_column("Author", overflow="ellipsis", no_wrap=True)
+        table.add_column("Source", overflow="ellipsis", no_wrap=True)
         for index in range(start, min(start + page_size, len(results))):
             result = results[index]
             table.add_row("›" if index == cursor else " ",
                           Text("[x]" if index in selected else "[ ]"),
                           Text(result["title"]), Text(result["author"]),
+                          Text(result.get("source", "Archive")),
                           style="bold black on cyan" if index == cursor else None)
         console.print(table)
+        if detail_lines:
+            if cursor not in descriptions:
+                result = results[cursor]
+                descriptions[cursor] = book_description(result)
+            description = descriptions[cursor] or "No description available."
+            subjects = results[cursor].get("subjects") or []
+            width = max(1, min(terminal_width, console.width) - 4)
+            subject_line = None
+            if subjects and detail_lines > 1:
+                subject_line = _preview_lines("Subjects: " + ", ".join(subjects[:4]), width, 1)
+            summary = _preview_lines(
+                "Description: " + description, width, detail_lines - bool(subject_line)
+            )
+            if subject_line:
+                summary.append("\n").append_text(subject_line)
+            console.print(Panel(summary, title="About this book", border_style="dim", padding=(0, 1)))
         console.print(Text("↑/↓ move  space select  enter add  q cancel", style="dim",
                            no_wrap=True, overflow="ellipsis"), crop=True)
         try:
@@ -198,13 +248,71 @@ def version() -> None:
     typer.echo(f"pyread {__version__}")
 
 
+def _setup_preferences() -> None:
+    """Ask for preferences and save them after the prompts complete."""
+    language = Prompt.ask("Search language", choices=["en", "any"],
+                          default=state.get_setting("language"), console=console)
+    categories = ""
+    if Confirm.ask("Enable random book suggestions?", default=bool(
+        state.get_setting("categories")
+    ), console=console):
+        categories = Prompt.ask(
+            "Favorite categories (comma-separated)",
+            default=state.get_setting("categories") or "science fiction, history",
+            console=console,
+        )
+    state.set_setting("language", language)
+    state.set_setting("categories", categories)
+    state.set_setting("setup_complete", "yes")
+
+
+@app.callback(invoke_without_command=True)
+def launch(ctx: typer.Context) -> None:
+    """Open Pyread and offer to configure it on the first interactive launch."""
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive and ctx.invoked_subcommand not in ("config", "version") and "--help" not in sys.argv:
+        if state.get_setting("setup_complete") == "no":
+            if Confirm.ask("Set up Pyread preferences?", default=True, console=console):
+                _setup_preferences()
+            else:
+                state.set_setting("setup_complete", "yes")
+    if ctx.invoked_subcommand is None:
+        console.print(ctx.get_help(), markup=False, highlight=False)
+
+
+@app.command("config")
+def config_cmd(
+    language: str | None = typer.Option(None, "--language", help="Default search language: en or any."),
+    interactive: bool = typer.Option(False, "--interactive", help="Open interactive setup."),
+) -> None:
+    """Show or update reading preferences."""
+    if interactive:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise typer.BadParameter("Interactive setup requires a terminal.", param_hint="--interactive")
+        _setup_preferences()
+        return
+    if language is not None:
+        try:
+            state.set_setting("language", language)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--language") from error
+        console.print(f"[green]Default search language set to {language}.[/green]")
+    else:
+        console.print(f"Default search language: [bold]{state.get_setting('language')}[/bold]")
+        console.print(Text("Favorite categories: " + (state.get_setting("categories") or "Disabled")))
+
+
 @app.command("search")
 def search_cmd(
     query: str = typer.Argument(..., help="Subject or genre to search for, such as science fiction."),
     kind: str = typer.Option("nonfiction", help="Reading speed to use: fiction or nonfiction."),
     limit: int = typer.Option(10, min=1, max=100, help="Maximum candidate results to fetch (1–100)."),
+    language: str | None = typer.Option(None, "--language", help="Override configured language: en or any."),
 ) -> None:
     """Search Open Library and add books to your pool."""
+    language = language or state.get_setting("language")
+    if language not in ("en", "any"):
+        raise typer.BadParameter("Choose en or any.", param_hint="--language")
     if kind not in ("fiction", "nonfiction"):
         raise typer.BadParameter("Choose fiction or nonfiction.", param_hint="--kind")
     if state.count() >= state.MAX_POOL_SIZE:
@@ -213,7 +321,7 @@ def search_cmd(
 
     with console.status(f"Searching for {query!r}..."):
         try:
-            results = search_books(query, limit=limit)
+            results = search_books(query, limit=limit, language=language)
         except requests.RequestException as e:
             console.print(f"[red]Search failed: {escape(str(e))}[/red]")
             raise typer.Exit(1)
@@ -222,17 +330,55 @@ def search_cmd(
         console.print(f"[red]No books found for {query!r}.[/red]")
         raise typer.Exit(1)
 
-    indices = _select_search_results(results, query)
+    _add_search_results(results, query, kind, language)
+
+
+@app.command("suggest")
+def suggest_cmd(
+    category: str | None = typer.Option(None, "--category", help="Use this category for one suggestion list."),
+    kind: str = typer.Option("nonfiction", help="Reading speed to use: fiction or nonfiction."),
+) -> None:
+    """Suggest random books from a favorite category."""
+    if kind not in ("fiction", "nonfiction"):
+        raise typer.BadParameter("Choose fiction or nonfiction.", param_hint="--kind")
+    categories = [value.strip() for value in (category or state.get_setting("categories")).split(",")
+                  if value.strip()]
+    if not categories:
+        console.print("Set favorite categories with pyread config --interactive, or supply --category.")
+        return
+    if state.count() >= state.MAX_POOL_SIZE:
+        console.print("[yellow]Your reading pool is full. Remove a book before adding suggestions.[/yellow]")
+        return
+    topic = random.choice(categories)
+    language = state.get_setting("language")
+    try:
+        with console.status(Text(f"Finding suggestions for {topic}…")):
+            candidates = search_books(topic, limit=30, language=language)
+    except requests.RequestException as error:
+        console.print(Text(f"Suggestions unavailable: {error}", style="red"))
+        raise typer.Exit(1) from error
+    owned = {book["identifier"] for book in state.list_books()}
+    candidates = [book for book in candidates if owned.isdisjoint(book["identifiers"])]
+    if not candidates:
+        console.print(Text(f"No new suggestions found for {topic}."))
+        return
+    _add_search_results(random.sample(candidates, min(8, len(candidates))), topic, kind, language)
+
+
+def _add_search_results(results: list[dict], query: str, kind: str, language: str) -> None:
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        with console.screen():
+            indices = _select_search_results(results, query)
+    else:
+        indices = _select_search_results(results, query)
     if not indices:
         return
-    if sys.stdout.isatty():
-        console.clear()
     for index in indices:
         result = results[index]
         title = escape(result["title"])
         with console.status(f"Verifying {title}..."):
             try:
-                identifier = resolve_public_identifier(result["identifiers"])
+                identifier = resolve_public_identifier(result["identifiers"], language=language)
             except requests.RequestException as e:
                 console.print(f"[red]Verification failed: {escape(str(e))}[/red]")
                 continue
@@ -265,11 +411,12 @@ def list_cmd() -> None:
     table.add_column("Title")
     table.add_column("Author", style="cyan")
     table.add_column("Kind/Genre", style="green")
-    table.add_column("Progress", justify="right")
+    table.add_column("Pages read", justify="right")
+    page_totals = state.pages_by_book()
     for b in books:
         marker = "→" if b["id"] == last_id else " "
         table.add_row(str(b["id"]), f"{marker} {b['title']}",
-                      b["author"], b["genre"] or b["kind"], f"{b['offset']:,} chars" if b["offset"] else "Not started")
+                      b["author"], b["genre"] or b["kind"], f"{page_totals.get(b['identifier'], 0):,}" if b["offset"] else "Not started")
     console.print(table)
 
 
@@ -345,8 +492,9 @@ def next_command(
     # --- fetch raw text ---
     with console.status(f"Fetching {escape(book['title'])}..."):
         try:
-            raw_text = fetch_ia_text(book["identifier"])
-        except (FileNotFoundError, requests.RequestException) as e:
+            raw_text = cached_text(state.DB_PATH.parent / "books", book["identifier"],
+                                   lambda: fetch_book_text(book["identifier"]))
+        except (FileNotFoundError, ValueError, requests.RequestException) as e:
             console.print(f"[red]{escape(str(e))}[/red]")
             raise typer.Exit(1)
 
@@ -359,7 +507,7 @@ def next_command(
     excerpt = "\n\n".join(segment[0] for segment in segments)
     chars = segments[-1][2] if segments else 0
     if not excerpt:
-        console.print(f"[yellow]End of {escape(book['title'])} (offset {book['offset']}).[/yellow]")
+        console.print(f"[yellow]You have reached the end of {escape(book['title'])}.[/yellow]")
         raise typer.Exit(1)
 
     # --- non-interactive: print panel, save full progress ---
@@ -367,9 +515,9 @@ def next_command(
         console.print()
         console.print(Panel(Text(excerpt), padding=(1, 2), border_style="cyan"))
         console.print(
-            f"[dim]— {book['title']}, {book['author']} · "
-            f"{book['genre'] or book['kind']} · {minutes} min · "
-            f"+{chars} chars (total {start + chars})[/dim]",
+            f"[dim]— {escape(book['title'])}, {escape(book['author'])} · "
+            f"{escape(book['genre'] or book['kind'])} · {minutes} min · "
+            "excerpt saved[/dim]",
             justify="right",
         )
         state.record_reading(book["id"], start + chars, 0)
@@ -392,11 +540,11 @@ def next_command(
     state.record_reading(book["id"], start + final_offset, pages_read)
 
     if read_to_end:
-        console.print(f"[green]Finished this excerpt from {book['title']}.[/green]")
+        console.print(f"[green]Finished this excerpt from {escape(book['title'])} · {pages_read} page(s) read.[/green]")
         console.print("[dim]Run again for more, or: pyread next --continue[/dim]")
     else:
         console.print(
-            f"[dim]Saved: {book['title']} @ offset {start + final_offset}[/dim]"
+            f"[dim]Saved: {escape(book['title'])} · {pages_read} page(s) read this session.[/dim]"
         )
 
 

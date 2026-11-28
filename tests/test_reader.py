@@ -156,3 +156,60 @@ def test_page_line_limit_and_terminal_height(monkeypatch):
     assert cli._page_size(40) == (100, 24)
     monkeypatch.setattr(cli, "_terminal_size", lambda: (80, 12))
     assert cli._page_size(12) == (76, 4)
+
+
+def test_gutenberg_boilerplate_is_not_part_of_excerpt():
+    raw = ("Metadata\n*** START OF THE PROJECT GUTENBERG EBOOK EXAMPLE ***\n\n"
+           "Actual text.\n\n*** END OF THE PROJECT GUTENBERG EBOOK EXAMPLE ***\n\nLicense")
+    content, offset = strip_front_matter(raw)
+    assert raw[offset:] == content
+    excerpt, consumed = collect_until(content, 100)
+    assert excerpt == "Actual text."
+    assert content[consumed:].startswith("\n\n*** END")
+
+
+def test_book_cache_preserves_newlines_and_works_offline(tmp_path):
+    from pyread.core.cache import cached_text
+
+    text = "first\r\nsecond\r\n"
+    assert cached_text(tmp_path, "book", lambda: text) == text
+    def offline():
+        raise AssertionError("should use cached text")
+    assert cached_text(tmp_path, "book", offline) == text
+
+
+def test_page_cache_reuses_layout_and_keys_on_size(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    calls = []
+    def paginate(segments, width, height):
+        calls.append((width, height))
+        return [("page", 10)]
+    segments = [("text", 10, 20)]
+    assert state.cached_pages(segments, 80, 12, paginate) == [("page", 10)]
+    assert state.cached_pages(segments, 80, 12, paginate) == [("page", 10)]
+    state.cached_pages(segments, 40, 12, paginate)
+    assert calls == [(80, 12), (40, 12)]
+
+
+def test_printed_excerpt_uses_cache_and_reports_no_raw_offsets(tmp_path, monkeypatch):
+    from io import StringIO
+    from rich.console import Console
+    from pyread import cli, state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    assert state.add_book("sample", "Test book", "Author")
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=80))
+    monkeypatch.setattr(cli, "fetch_book_text", lambda _: "First sentence. Another sentence. " * 20)
+    cli.next_command(minutes=1, continue_last=False, book_id=1, page_lines=12,
+                     timer_minutes=None, no_pager=True)
+    assert "offset" not in output.getvalue().lower()
+    assert "chars" not in output.getvalue().lower()
+    assert state.get_book(1)["offset"] > 0
+    monkeypatch.setattr(cli, "fetch_book_text", lambda _: (_ for _ in ()).throw(AssertionError("offline")))
+    # Reading from a saved cached book does not contact the source again.
+    state.set_offset(1, 0)
+    cli.next_command(minutes=1, continue_last=False, book_id=1, page_lines=12,
+                     timer_minutes=None, no_pager=True)

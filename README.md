@@ -1,6 +1,6 @@
 # pyread
 
-A terminal reading tool for public-domain texts from Open Library and the Internet Archive. Build a small reading pool and read excerpts sized to your available time. Progress is stored locally in `~/.pyread/state.db`.
+A terminal reading tool for publicly available books from Open Library / Internet Archive and Project Gutenberg (via Gutendex). Build a small reading pool and read excerpts sized to your available time. Progress is stored locally in `~/.pyread/state.db`. Availability and public-domain status can vary by country.
 
 ## Setup
 
@@ -11,7 +11,27 @@ uv sync
 uv run pyread search psychology
 ```
 
-Use the arrow keys (or `j` and `k`) to browse results. Press space to select books, then Enter to add them to your pool (up to five); Enter without a selection adds the highlighted book. Press `q` to cancel. When input is piped, enter comma-separated result numbers instead. Search defaults to nonfiction; use `--kind fiction` for fiction. Use `--limit` to retrieve more results.
+Use the arrow keys (or `j` and `k`) to browse results. Press space to select books, then Enter to add them to your pool (up to five); Enter without a selection adds the highlighted book. Press `q` to cancel. When input is piped, enter comma-separated result numbers instead. Search accepts a topic, title, or author and combines results from the available catalogs. The source is shown alongside each result, and the highlighted result shows a description or subject information when available. Search defaults to nonfiction; use `--kind fiction` for fiction. Use `--limit` to retrieve more results. English-language results are the default. Catalog language data can be incomplete, and Open Library works may have editions in several languages.
+
+
+Set the default search language or override it for one search:
+
+```bash
+uv run pyread config                  # show preferences
+uv run pyread config --language any   # search all languages by default
+uv run pyread config --language en    # restore English
+uv run pyread search history --language any
+```
+
+On your first interactive launch, Pyread offers to set your search language and
+favorite categories. Setup is optional. Run `uv run pyread config --interactive`
+to change your preferences later or turn suggestions off.
+
+Run `uv run pyread suggest` to browse a random shortlist from one of your
+saved categories. Use `uv run pyread suggest --category history` to pick a
+category for one run. Choose which books to add using the search selector.
+
+For Python integrations, use `pyread.state.get_setting("language")` and `pyread.state.set_setting("language", "en")`. Supported values are `en` and `any`. Preferences are stored in the local state database.
 
 ```bash
 uv run pyread list
@@ -28,10 +48,12 @@ The interactive reader opens in a separate terminal screen and returns to your s
 
 `--minutes` estimates how much text to fetch. Add `--timer MINUTES` for a separate interactive reading alert: the terminal bell rings when time is up, and a message appears when the page is next redrawn. The timer starts after the book loads and stops when you leave the reader; it does not close the reader or change saved progress. Terminal bell settings determine whether the sound is audible. Timers require an interactive terminal and cannot be used with `--no-pager`.
 
-Texts are OCR scans, so quality varies. Search and reading require network access. Reading speeds are estimates and the excerpt may exceed the requested time to preserve paragraph boundaries.
+Internet Archive texts are often OCR scans, so quality varies. Search requires network access. Once a book has been downloaded, its exact text is cached in `~/.pyread/books/` and can be read offline; the first download still needs a network connection. Recent page layouts are cached in the local database and rebuilt when the text or terminal dimensions change. Keep the cached text when moving or backing up your database, since bookmarks refer to that exact edition. If a catalog or mirror is unavailable, results and downloads may be limited. Reading speeds are estimates and the excerpt may exceed the requested time to preserve paragraph boundaries.
 
 Run tests with `uv run pytest`.
 
 `stats` counts completed interactive screen pages from new sessions, not physical book pages. Page counts depend on terminal size; revisiting a page in the same layout does not count it again. Resizing can cause pages to be counted again. Printed excerpts do not add to the page count. Statistics are retained when a book is removed from the pool.
 
 Run `uv run pyread --help` or `uv run pyread next --help` for all commands and options.
+
+Catalog and mirror information: [Open Library Search API](https://openlibrary.org/dev/docs/api/search), [Gutendex API](https://gutendex.com/), and [Project Gutenberg mirrors](https://www.gutenberg.org/help/mirroring.html).

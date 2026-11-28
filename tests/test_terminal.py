@@ -47,19 +47,23 @@ _render_page(page, 1, 10, "Book title")
             os.close(slave)
 
 
-def test_pager_uses_alternate_screen_for_multiple_pages():
+def test_pager_uses_alternate_screen_for_multiple_pages(tmp_path):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 176, 0, 0))
         code = '''import click
 from pyread.cli import console, _read_interactive
+from pyread import state
+from pathlib import Path
+import os
+state.DB_PATH = Path(os.environ["PYREAD_TEST_DB"])
 keys = iter(["n", "q"])
 click.getchar = lambda: next(keys)
 with console.screen():
     _read_interactive([("words and more words " * 500, 0, 10000)], "Book title", 10000)
 '''
         env = os.environ.copy()
-        env.update(TERM="xterm-256color", COLUMNS="176", LINES="32")
+        env.update(TERM="xterm-256color", COLUMNS="176", LINES="32", PYREAD_TEST_DB=str(tmp_path / "state.db"))
         process = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave,
                                    stderr=slave, env=env)
         os.close(slave)

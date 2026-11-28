@@ -5,6 +5,13 @@ import re
 
 def strip_front_matter(text: str) -> tuple[str, int]:
     """Return the text after likely front matter and its original offset."""
+    marker = re.search(r"^\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$",
+                       text, re.MULTILINE | re.IGNORECASE)
+    if marker:
+        start = marker.end()
+        while start < len(text) and text[start] in "\r\n":
+            start += 1
+        return text[start:], start
     heading = re.search(
         r"^[ \t]*(?:CHAPTER|BOOK|PART)\s+(?:[IVXLCDM]+|\d+)\b",
         text, re.MULTILINE | re.IGNORECASE,
@@ -20,6 +27,7 @@ def strip_front_matter(text: str) -> tuple[str, int]:
 
 
 def _clean_block(block: str) -> str:
+    block = block.replace("\x00", "").replace("\u00ad", "")
     block = re.sub(r"(\w)-[ \t]*\r?\n[ \t]*(\w)", r"\1\2", block)
     lines = []
     for line in block.splitlines():
@@ -32,6 +40,10 @@ def _clean_block(block: str) -> str:
 
 def collect_segments(text: str, target: int) -> list[tuple[str, int, int]]:
     """Return cleaned blocks with their start and end offsets in *text*."""
+    end_marker = re.search(r"^\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$",
+                           text, re.MULTILINE | re.IGNORECASE)
+    if end_marker:
+        text = text[:end_marker.start()]
     segments = []
     words = 0
     for match in re.finditer(r"\S[\s\S]*?(?=\r?\n\s*\r?\n|\Z)", text):

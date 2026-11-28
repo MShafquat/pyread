@@ -30,3 +30,93 @@ def test_enter_selects_highlighted_and_q_cancels(monkeypatch):
     assert cli._select_search_results(results, "x") == [0]
     monkeypatch.setattr(cli.click, "getchar", lambda: "q")
     assert cli._select_search_results(results, "x") == []
+
+
+def test_search_displays_description_for_highlighted_book(monkeypatch):
+    results = [{"title": "A", "author": "B", "description": "A remarkable book."}]
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=60, height=20))
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.click, "getchar", lambda: "q")
+    assert cli._select_search_results(results, "x") == []
+    assert "About this book" in output.getvalue()
+    assert "A remarkable book." in output.getvalue()
+
+
+def test_language_setting_defaults_and_persists(tmp_path, monkeypatch):
+    import pytest
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    assert state.get_setting("language") == "en"
+    state.set_setting("language", "any")
+    assert state.get_setting("language") == "any"
+    with pytest.raises(ValueError):
+        state.set_setting("language", "fr")
+
+
+def test_search_with_description_fits_terminal(monkeypatch):
+    output = StringIO()
+    results = [{"title": f"Book {i}", "author": "Writer", "description": "A detailed story. " * 100} for i in range(20)]
+    monkeypatch.setattr(cli, "console", Console(file=output, width=60, height=16))
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.click, "getchar", lambda: "q")
+    cli._select_search_results(results, "books")
+    assert len(output.getvalue().splitlines()) <= 15
+
+
+def test_suggestions_use_saved_preferences_and_exclude_pool(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("categories", "history")
+    state.add_book("owned")
+    captured = []
+
+    def search(topic, *, limit, language):
+        assert (topic, language) == ("history", "en")
+        return [{"identifiers": ["owned"]}, {"identifiers": ["new"]}]
+
+    monkeypatch.setattr(cli, "search_books", search)
+    monkeypatch.setattr(cli, "_add_search_results",
+                        lambda results, *args: captured.extend(results))
+    cli.suggest_cmd(category=None, kind="nonfiction")
+    assert captured == [{"identifiers": ["new"]}]
+
+
+def test_first_launch_can_skip_setup(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(cli.sys, "stdin", terminal)
+    monkeypatch.setattr(cli.sys, "stdout", terminal)
+    monkeypatch.setattr(cli.sys, "argv", ["pyread", "list"])
+    prompts = []
+    monkeypatch.setattr(cli.Confirm, "ask", lambda question, **kwargs: prompts.append(question))
+    context = SimpleNamespace(invoked_subcommand="list")
+    cli.launch(context)
+    cli.launch(context)
+    assert len(prompts) == 1
+    assert state.get_setting("setup_complete") == "yes"
+    assert state.get_setting("categories") == ""
+
+
+def test_description_preview_truncates_at_word_boundaries():
+    assert cli._preview_lines("one two three four", 7, 1).plain == "one…"
+    assert cli._preview_lines("unbreakable word", 5, 2).plain == "…\nword"
+
+
+def test_panel_preserves_initial_letters_on_wrapped_preview_lines():
+    from rich.panel import Panel
+
+    output = StringIO()
+    terminal = Console(file=output, width=20)
+    preview = cli._preview_lines("Alpha 漢字字 Bravo Charlie Deltalong", 16, 3)
+    terminal.print(Panel(preview, padding=(0, 1)))
+    rendered = output.getvalue()
+    assert "│ Alpha 漢字" in rendered
+    assert "│ Bravo Charlie" in rendered
+    assert "│ Deltalong" in rendered
