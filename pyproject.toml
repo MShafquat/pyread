@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyread"
+version = "0.1.0"
+description = "A terminal-based reading tool."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.4",
+    "requests>=2.34.2",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+pyread = "pyread.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pyread"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
