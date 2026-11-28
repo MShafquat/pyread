@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import os
 import random
 import sys
+from dataclasses import dataclass
 from time import monotonic
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -17,10 +20,11 @@ from rich.text import Text
 from rich.markup import escape
 
 from pyread import state
+from pyread.terminal import key_reader
 from pyread.core.budget import target_words
-from pyread.core.cache import cached_text
+from pyread.core.cache import cached_text, read_cached_text
 from pyread.core.timer import ReadingTimer
-from pyread.core.extractor import collect_segments, strip_front_matter
+from pyread.core.extractor import book_text_end, collect_segments, strip_front_matter
 from pyread.core.fetcher import (
     book_description,
     available_identifier,
@@ -107,7 +111,8 @@ def _page_size(max_lines: int = 12) -> tuple[int, int]:
     return max(1, min(width - 4, 100)), max(1, min(max_lines, height - 8))
 
 
-def _render_page(text: str, num: int, total: int, title: str, timer_expired: bool = False) -> None:
+def _render_page(text: str, num: int, total: int, title: str, timer_expired: bool = False,
+                 progress: str | None = None) -> None:
     width, height = _terminal_size()
     # Rich also consults COLUMNS when rendering; use the same measured dimensions
     # for wrapping and output so a stale environment cannot add extra rows.
@@ -116,7 +121,8 @@ def _render_page(text: str, num: int, total: int, title: str, timer_expired: boo
                      no_color=console.no_color)
     screen.clear()
     heading = Text(title, style="bold cyan", overflow="ellipsis", no_wrap=True)
-    screen.print(Panel(Text(text), title=heading, subtitle=f"{num} / {total}",
+    subtitle = f"{num} / {total}" + (f" · Book {progress}" if progress else "")
+    screen.print(Panel(Text(text), title=heading, subtitle=subtitle,
                         border_style="cyan", padding=(0, 1), width=min(width, 104)),
                   width=width)
     controls_text = "Timer finished • " if timer_expired else ""
@@ -128,6 +134,7 @@ def _render_page(text: str, num: int, total: int, title: str, timer_expired: boo
 def _read_interactive(
     segments: list[tuple[str, int, int]], title: str, total_chars: int,
     timer: ReadingTimer | None = None, page_lines: int = 12,
+    progress: BookProgress | None = None, excerpt_start: int = 0,
 ) -> tuple[int, bool, int]:
     """Navigate pages, counting each completed page once per layout."""
     width, height = _page_size(page_lines)
@@ -146,7 +153,8 @@ def _read_interactive(
             pages = state.cached_pages(segments, width, height, _paginate)
             idx = next((i for i, page in enumerate(pages) if page[1] >= offset), len(pages) - 1)
         _render_page(pages[idx][0], idx + 1, len(pages), title,
-                     timer_expired=bool(timer and timer.expired.is_set()))
+                     timer_expired=bool(timer and timer.expired.is_set()),
+                     progress=progress.label(excerpt_start + pages[idx][1]) if progress else None)
         try:
             key = click.getchar()
         except (KeyboardInterrupt, EOFError):
@@ -212,9 +220,19 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
             return []
         return [index for index in indices if 0 <= index < len(results)]
 
+    with key_reader() as read_key:
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            return _browse_results(results, title, suggested, read_key, executor)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _browse_results(results, title, suggested, read_key, executor) -> list[int]:
     cursor = 0
     selected: set[int] = set()
-    descriptions: dict[int, str] = {}
+    descriptions = {}
+    pending = None
     while True:
         # Leave room for the title, table borders, controls and the terminal's last row.
         terminal_width, terminal_height = _terminal_size()
@@ -238,10 +256,17 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
                           style="bold black on cyan" if index == cursor else None)
         console.print(table)
         if detail_lines:
-            if cursor not in descriptions:
-                result = results[cursor]
-                descriptions[cursor] = book_description(result)
-            description = descriptions[cursor] or "No description available."
+            result = results[cursor]
+            if pending and pending[1].done():
+                index, future = pending
+                descriptions[index] = future.result()
+                pending = None
+            if cursor not in descriptions and pending is None:
+                if result.get("work_key"):
+                    pending = (cursor, executor.submit(book_description, result))
+                else:
+                    descriptions[cursor] = result.get("description", "")
+            description = descriptions.get(cursor, "Loading…") or "No description available."
             subjects = results[cursor].get("subjects") or []
             width = max(1, min(terminal_width, console.width) - 4)
             subject_line = None
@@ -256,14 +281,16 @@ def _select_search_results(results: list[dict], query: str) -> list[int]:
         console.print(Text("↑/↓ move  space select  enter add  q cancel", style="dim",
                            no_wrap=True, overflow="ellipsis"), crop=True)
         try:
-            key = click.getchar()
+            key = read_key(0.1 if detail_lines and pending else None)
+            if key is None:
+                continue
         except (KeyboardInterrupt, EOFError):
             return []
         if key in ("q", "Q", "\x1b"):
             return []
-        if key in ("\x1b[A", "k", "K"):
+        if key in ("\x1b[A", "\x1bOA", "k", "K"):
             cursor = max(0, cursor - 1)
-        elif key in ("\x1b[B", "j", "J"):
+        elif key in ("\x1b[B", "\x1bOB", "j", "J"):
             cursor = min(len(results) - 1, cursor + 1)
         elif key == " ":
             if cursor in selected:
@@ -283,18 +310,20 @@ def version() -> None:
     typer.echo(f"pyread {__version__}")
 
 
-CATEGORY_CHOICES = (
-    "science fiction", "mystery", "fantasy", "classics", "history",
-    "philosophy", "psychology", "science", "biography", "travel",
-)
+SUGGESTION_TABS = {
+    "Fiction": ("science fiction", "mystery", "fantasy", "classics"),
+    "Nonfiction": ("history", "philosophy", "psychology", "science", "biography", "travel"),
+}
 
 
-def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0) -> str | None:
+def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0,
+          header: tuple[str, ...] = (), *, tabs: bool = False) -> str | None:
     """Choose a row immediately with arrows and Enter, restoring the shell on exit."""
     with _screen():
         while True:
             width, height = _terminal_size()
-            visible = max(1, height - 5)
+            shown_header = header if height >= len(header) + 7 else header[-3:] if height >= 10 else ()
+            visible = max(1, height - 5 - len(shown_header))
             start = max(0, cursor - visible + 1)
             body = Text()
             for index in range(start, min(start + visible, len(rows))):
@@ -307,9 +336,12 @@ def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0) -> str | Non
                 if index + 1 < min(start + visible, len(rows)):
                     body.append("\n")
             console.clear()
+            for line in shown_header:
+                console.print(Text(line, style="bold cyan", no_wrap=True, overflow="ellipsis"), width=width)
             console.print(Panel(body, title=Text(title), border_style="cyan",
                                 padding=(0, 1)), width=width)
-            console.print(Text("↑/↓ Move   Enter Select   Esc Back", no_wrap=True,
+            controls = "←/→ Tabs   " if tabs else ""
+            console.print(Text(controls + "↑/↓ Move   Enter Select   Esc Back", no_wrap=True,
                                overflow="ellipsis", style="dim"), width=width)
             try:
                 key = click.getchar()
@@ -317,6 +349,10 @@ def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0) -> str | Non
                 return None
             if key in ("q", "\x1b"):
                 return None
+            if tabs and key in ("\x1b[D", "\x1bOD"):
+                return "previous-tab"
+            if tabs and key in ("\x1b[C", "\x1bOC", "\t"):
+                return "next-tab"
             if key in ("\r", "\n", " "):
                 return rows[cursor][1]
             if key in ("\x1b[A", "\x1bOA", "k"):
@@ -329,19 +365,33 @@ def _setup_preferences() -> None:
     language = state.get_setting("language")
     minutes = int(state.get_setting("minutes"))
     categories = set(filter(None, map(str.strip, state.get_setting("categories").split(","))))
-    choices = (*CATEGORY_CHOICES, *sorted(categories.difference(CATEGORY_CHOICES)))
+    known = {category for choices in SUGGESTION_TABS.values() for category in choices}
+    extra = tuple(sorted(categories - known))
+    tab_names = ("General", *SUGGESTION_TABS)
+    tab_index = 0
     cursor = 0
     while True:
-        rows = [
-            (f"Search language   {'English' if language == 'en' else 'Any language'}", "language"),
-            (f"Reading time   {minutes} min", "minutes"),
-            *((f"{'✓' if category in categories else '○'} Suggest {category}", f"category:{category}")
-              for category in choices),
-            ("Save and return", "save"),
-        ]
-        action = _menu("Settings · select categories to enable suggestions", rows, cursor)
+        tab = tab_names[tab_index]
+        if tab == "General":
+            rows = [
+                (f"Search language   {'English' if language == 'en' else 'Any language'}", "language"),
+                (f"Reading time   {minutes} min", "minutes"),
+                ("Choose suggestion topics", "suggestions"),
+            ]
+        else:
+            choices = SUGGESTION_TABS[tab] + (extra if tab == "Nonfiction" else ())
+            rows = [(f"{'✓' if category in categories else '○'} {category.title()}", f"category:{category}")
+                    for category in choices]
+        rows.append(("Save and return", "save"))
+        header = ("Suggest books", "  ".join(f"[{name}]" if name == tab else name for name in tab_names))
+        action = _menu("Settings", rows, cursor, header, tabs=True)
         if action is None:
             return
+        if action in ("previous-tab", "next-tab", "suggestions"):
+            step = -1 if action == "previous-tab" else 1
+            tab_index = (tab_index + step) % len(tab_names)
+            cursor = 0
+            continue
         cursor = next(index for index, (_, key) in enumerate(rows) if key == action)
         if action == "save":
             state.set_setting("language", language)
@@ -370,17 +420,56 @@ def _reading_time(seconds: int | None) -> str:
     return f"{minutes}m {remainder:02d}s" if minutes else f"{remainder}s"
 
 
+HOME_BANNER = ("=======================", "   P Y R E A D", "=======================")
+
+# The opening sentence from Project Gutenberg eBook 1342.
+FEATURED_BOOK = {
+    "identifier": "gutenberg:1342",
+    "title": "Pride and Prejudice",
+    "author": "Jane Austen",
+    "excerpt": "It is a truth universally acknowledged, that a single man in possession "
+               "of a good fortune must be in want of a wife.",
+}
+
+
+@dataclass(frozen=True)
+class BookProgress:
+    start: int
+    end: int
+
+    def label(self, offset: int) -> str:
+        length = self.end - self.start
+        if length <= 0:
+            return "0%"
+        return f"{min(100, max(0, (offset - self.start) * 100 // length))}%"
+
+
+def _book_progress(text: str) -> BookProgress:
+    return BookProgress(strip_front_matter(text)[1], book_text_end(text))
+
+
+def _saved_book_labels(books: list[dict]) -> dict[int, str]:
+    labels = {}
+    for book in books:
+        text = read_cached_text(state.DB_PATH.parent / "books", book["identifier"])
+        progress = _book_progress(text).label(book["offset"]) if text else (
+            "Not started" if not book["offset"] else "Progress unavailable"
+        )
+        labels[book["id"]] = f"{book['title']} · {progress}"
+    return labels
+
+
 def _stats_highlights(stats: list[dict]) -> list[str]:
-    if not stats:
-        return []
     measured = [row for row in stats if row["seconds"] is not None]
+    seconds = sum(row["seconds"] for row in measured)
     lines = [
-        f"Recorded reading time · {_reading_time(sum(row['seconds'] for row in measured) if measured else None)}",
-        f"{len(stats)} books opened · {sum(row['pages'] for row in stats):,} pages read",
+        f"{_reading_time(seconds)} read  |  {sum(row['pages'] for row in stats):,} pages",
     ]
     if measured:
         favorite = max(measured, key=lambda row: row["seconds"])
-        lines.append(f"Most time spent · {favorite['title']} ({_reading_time(favorite['seconds'])})")
+        lines.append(f"Most read: {favorite['title']} · {_reading_time(favorite['seconds'])}")
+    else:
+        lines.append("Most read: no timed sessions yet")
     return lines
 
 
@@ -390,44 +479,44 @@ def _home() -> None:
         state.set_setting("setup_complete", "yes")
     while True:
         books = state.list_books()
-        pages = state.pages_by_book()
         last = state.last_read()
+        labels = _saved_book_labels(books)
+        featured = not any(book["identifier"] == FEATURED_BOOK["identifier"] for book in books)
         rows = []
         if last:
-            rows.append((f"Continue · {last['title']}", "continue"))
-        rows.extend((f"{book['title']} · {pages.get(book['identifier'], 0)} pages", str(book["id"]))
+            rows.append((f"Continue · {labels.get(last['id'], last['title'])}", "continue"))
+        rows.extend((labels[book["id"]], str(book["id"]))
                     for book in books)
+        if featured:
+            rows.append((f"Featured · {FEATURED_BOOK['title']} — {FEATURED_BOOK['author']}", "featured"))
         rows.append(("Search for books", "search"))
         if books:
-            rows.append(("Remove a book", "remove"))
+            rows.append(("Edit library", "remove"))
         if state.get_setting("categories"):
             rows.append(("Random book suggestions", "suggest"))
-        rows.extend([("Reading stats", "stats"), ("Settings", "settings"), ("Quit", "quit")])
-        action = _menu(f"Pyread · Library {len(books)}/{state.MAX_POOL_SIZE}", rows)
+        rows.extend([("Settings", "settings"), ("Quit", "quit")])
+        highlights = _stats_highlights(state.reading_stats())
+        if featured:
+            highlights.append(f"“{FEATURED_BOOK['excerpt']}”")
+        action = _menu(f"Pyread · Library {len(books)}/{state.MAX_POOL_SIZE}", rows,
+                       header=(*HOME_BANNER, "", *highlights))
         if action in (None, "quit"):
             return
         if action == "settings":
             _setup_preferences()
             continue
         if action == "remove":
-            selected = _menu("Remove a book", [(book["title"], str(book["id"])) for book in books])
+            selected = _menu("Edit library · select a book to remove", [(book["title"], str(book["id"])) for book in books])
             if selected is not None:
                 book = next(book for book in books if str(book["id"]) == selected)
                 if _menu(f"Remove {book['title']}?", [("Keep book", "keep"), ("Remove book", "remove")]) == "remove":
                     state.remove_book(book["id"])
             continue
-        if action == "stats":
-            stats = state.reading_stats()
-            _menu("Reading stats", [
-                *((line, "back") for line in _stats_highlights(stats)),
-                *((f"{row['title']} · {row['pages']} pages · {row['sessions']} sessions · {_reading_time(row['seconds'])}", "back")
-                  for row in stats),
-                ("Back to library" if stats else "No pages recorded yet · Back", "back"),
-            ])
-            continue
         console.clear()
         try:
-            if action == "suggest":
+            if action == "featured":
+                _open_featured_book()
+            elif action == "suggest":
                 suggest_cmd(category=None, kind="nonfiction")
             elif action == "search":
                 query = Prompt.ask("Search by title, author, or subject", default="", console=console).strip()
@@ -439,6 +528,21 @@ def _home() -> None:
         except typer.Exit:
             pass
         _wait_to_close("Press any key to return to the library.")
+
+
+def _open_featured_book() -> None:
+    book = FEATURED_BOOK
+    excerpt = _preview_lines(book["excerpt"], max(1, _terminal_size()[0] - 4), 4)
+    if _menu(book["title"], [("Add and read", "read"), ("Back", "back")],
+             header=tuple(excerpt.plain.splitlines())) != "read":
+        return
+    console.clear()
+    if not state.add_book(book["identifier"], title=book["title"], author=book["author"],
+                          kind="fiction", genre="classics"):
+        console.print("Your library is full. Remove a book before adding this one.")
+        return
+    saved = next(item for item in state.list_books() if item["identifier"] == book["identifier"])
+    next_command(None, False, saved["id"], 12, None, False)
 
 
 @app.callback(invoke_without_command=True)
@@ -550,7 +654,9 @@ def suggest_cmd(
             for topic, books in groups:
                 for book in books:
                     if owned.isdisjoint(book["identifiers"]):
-                        suggestions.append(dict(book, category=topic))
+                        suggested_kind = ("fiction" if topic in SUGGESTION_TABS["Fiction"] else
+                                          "nonfiction" if topic in SUGGESTION_TABS["Nonfiction"] else kind)
+                        suggestions.append(dict(book, category=topic, kind=suggested_kind if category is None else kind))
                         owned.update(book["identifiers"])
                         remaining.append((topic, books))
                         break
@@ -589,7 +695,7 @@ def _add_search_results(results: list[dict], query: str, kind: str, language: st
         title = escape(result["title"])
         identifier = result["available_id"]
         if state.add_book(identifier, title=result["title"], author=result["author"],
-                          kind=kind, genre=result.get("category", query)):
+                          kind=result.get("kind", kind), genre=result.get("category", query)):
             console.print(f"[green]Added:[/green] {title} — {escape(result['author'])}")
         else:
             console.print(f"[yellow]Already in pool or full: {title}[/yellow]")
@@ -632,14 +738,6 @@ def stats_cmd() -> None:
     if not stats:
         console.print("[dim]No completed pages recorded yet. Advance a page while reading to begin.[/dim]")
         return
-    table = Table(title="Reading statistics")
-    table.add_column("Book", style="cyan")
-    table.add_column("Pages", justify="right")
-    table.add_column("Sessions", justify="right")
-    table.add_column("Reading time", justify="right")
-    for row in stats:
-        table.add_row(Text(row["title"]), str(row["pages"]), str(row["sessions"]), _reading_time(row["seconds"]))
-    console.print(table)
     for line in _stats_highlights(stats):
         console.print(Text(line, style="bold"))
     console.print("[dim]Pages depend on terminal size; printing excerpts does not count pages.[/dim]")
@@ -709,8 +807,8 @@ def next_command(
             raise typer.Exit(1)
 
     # --- compute absolute start in RAW coordinates ---
-    _, strip_at = strip_front_matter(raw_text)
-    start = max(book["offset"], strip_at)
+    progress = _book_progress(raw_text)
+    start = max(book["offset"], progress.start)
     text = raw_text[start:]
 
     segments = collect_segments(text, target)
@@ -743,7 +841,7 @@ def next_command(
         with _screen():
             started = monotonic()
             final_offset, read_to_end, pages_read = _read_interactive(
-                segments, book["title"], chars, timer, page_lines
+                segments, book["title"], chars, timer, page_lines, progress, start
             )
     finally:
         if timer:

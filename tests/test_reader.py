@@ -236,3 +236,18 @@ def test_stats_keep_reading_time_for_session_without_completed_pages(tmp_path, m
     state.record_reading(1, 20, 0, 75)
     row = state.reading_stats()[0]
     assert (row["pages"], row["sessions"], row["seconds"]) == (2, 2, 75)
+
+
+def test_cleaning_strips_scan_symbols_and_control_sequences():
+    text = "First sentence. | «© Second sentence.\n¦ ¦ ¦\n\x1b[31mThird sentence.\x1b[0m"
+    assert collect_until(text, 100)[0] == "First sentence. Second sentence. Third sentence."
+
+
+def test_book_progress_excludes_gutenberg_boilerplate():
+    from pyread.cli import _book_progress
+
+    raw = ("*** START OF THE PROJECT GUTENBERG EBOOK TEST ***\n\n"
+           "abcdefghij\n\n*** END OF THE PROJECT GUTENBERG EBOOK TEST ***\nLicense")
+    progress = _book_progress(raw)
+    assert progress.label(progress.start + 5) == "50%"
+    assert progress.label(progress.end) == "100%"

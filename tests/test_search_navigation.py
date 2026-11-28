@@ -93,7 +93,7 @@ def test_first_launch_can_skip_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
     setup_calls = []
     monkeypatch.setattr(cli, "_setup_preferences", lambda: setup_calls.append(True))
-    monkeypatch.setattr(cli, "_menu", lambda *args: None)
+    monkeypatch.setattr(cli, "_menu", lambda *args, **kwargs: None)
     cli._home()
     cli._home()
     assert setup_calls == [True]
@@ -124,11 +124,11 @@ def test_preference_menu_saves_time_and_categories(tmp_path, monkeypatch):
     from pyread import state
 
     monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
-    actions = iter(["minutes", "30", "category:history", "save"])
-    monkeypatch.setattr(cli, "_menu", lambda *args: next(actions))
+    actions = iter(["minutes", "30", "next-tab", "category:mystery", "next-tab", "category:history", "save"])
+    monkeypatch.setattr(cli, "_menu", lambda *args, **kwargs: next(actions))
     cli._setup_preferences()
     assert state.get_setting("minutes") == "30"
-    assert state.get_setting("categories") == "history"
+    assert state.get_setting("categories") == "history, mystery"
 
 
 def test_menu_arrow_selects_second_row(monkeypatch):

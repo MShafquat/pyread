@@ -87,3 +87,22 @@ with console.screen():
         os.close(master)
         if slave >= 0:
             os.close(slave)
+
+
+def test_key_reader_splits_batched_arrow_keys(monkeypatch):
+    from types import SimpleNamespace
+
+    from pyread import terminal
+
+    master, slave = pty.openpty()
+    try:
+        monkeypatch.setattr(terminal.sys, "stdin", SimpleNamespace(fileno=lambda: slave))
+        original = termios.tcgetattr(slave)
+        with terminal.key_reader() as read:
+            os.write(master, b"\x1b[B\x1b[B\x1b[Aq")
+            assert [read(0.2) for _ in range(4)] == ["\x1b[B", "\x1b[B", "\x1b[A", "q"]
+        flags = termios.ECHO | termios.ICANON
+        assert termios.tcgetattr(slave)[3] & flags == original[3] & flags
+    finally:
+        os.close(master)
+        os.close(slave)

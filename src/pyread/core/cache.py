@@ -7,15 +7,26 @@ from pathlib import Path
 from collections.abc import Callable
 
 
-def cached_text(directory: Path, identifier: str, fetch: Callable[[], str]) -> str:
-    """Read a previously downloaded edition, or atomically cache its text."""
+def _cache_path(directory: Path, identifier: str) -> Path:
     key = hashlib.sha256(identifier.encode("utf-8")).hexdigest()
-    path = directory / f"{key}.txt"
+    return directory / f"{key}.txt"
+
+
+def read_cached_text(directory: Path, identifier: str) -> str | None:
+    """Read the exact cached edition without contacting the network."""
     try:
-        with path.open(encoding="utf-8", newline="") as cached:
+        with _cache_path(directory, identifier).open(encoding="utf-8", newline="") as cached:
             return cached.read()
     except FileNotFoundError:
-        pass
+        return None
+
+
+def cached_text(directory: Path, identifier: str, fetch: Callable[[], str]) -> str:
+    """Read a previously downloaded edition, or atomically cache its text."""
+    path = _cache_path(directory, identifier)
+    cached = read_cached_text(directory, identifier)
+    if cached is not None:
+        return cached
     text = fetch()
     if not text.strip():
         raise ValueError("The book server returned an empty text.")

@@ -25,7 +25,7 @@ uv run pyread search history --language any
 
 Run `uv run pyread` to open the library. Use ↑/↓ or `j`/`k` to move,
 Enter to select, and Esc to go back. Open a saved book directly, resume the
-last book, search, or view reading stats from the library.
+last book, search, or choose **Edit library** to remove a book. The home screen shows total reading time, pages read, and the book with the most recorded time.
 
 The first interactive library launch opens Settings. Select language or
 reading time to change it, toggle the categories you want suggestions from,
@@ -65,3 +65,12 @@ Run `uv run pyread --help` or `uv run pyread next --help` for all commands and o
 Catalog and mirror information: [Open Library Search API](https://openlibrary.org/dev/docs/api/search), [Gutendex API](https://gutendex.com/), and [Project Gutenberg mirrors](https://www.gutenberg.org/help/mirroring.html).
 
 Reading stats include time spent with the interactive reader open. Older sessions retain their page counts, with no recorded duration.
+
+
+In Settings, use Left/Right or Tab to switch between General, Fiction, and
+Nonfiction. Toggle topics with Enter. The featured excerpt on the home screen
+opens a preview and an option to add the book and start reading.
+
+Book progress is an estimate based on your saved position in the cached edition.
+The reader also shows the current excerpt page. OCR cleanup removes recognizable
+scan artifacts while retaining the original cached text for bookmarks.
