@@ -68,7 +68,7 @@ def _conn() -> Iterator[sqlite3.Connection]:
 
 
 
-DEFAULT_SETTINGS = {"language": "en", "categories": "", "setup_complete": "no"}
+DEFAULT_SETTINGS = {"language": "en", "categories": "", "setup_complete": "no", "minutes": "15"}
 
 
 def get_setting(key: str) -> str:
@@ -88,6 +88,8 @@ def set_setting(key: str, value: str) -> None:
         raise ValueError("Language must be 'en' or 'any'.")
     if key == "setup_complete" and value not in ("yes", "no"):
         raise ValueError("Setup status must be yes or no.")
+    if key == "minutes" and (not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 180):
+        raise ValueError("Reading time must be between 1 and 180 minutes.")
     with _conn() as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
 

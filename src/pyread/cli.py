@@ -7,7 +7,7 @@ import requests
 import typer
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Confirm, Prompt
+from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
@@ -248,36 +248,141 @@ def version() -> None:
     typer.echo(f"pyread {__version__}")
 
 
+CATEGORY_CHOICES = (
+    "science fiction", "mystery", "fantasy", "classics", "history",
+    "philosophy", "psychology", "science", "biography", "travel",
+)
+
+
+def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0) -> str | None:
+    """Choose a row immediately with arrows and Enter, restoring the shell on exit."""
+    with console.screen():
+        while True:
+            width, height = _terminal_size()
+            visible = max(1, height - 5)
+            start = max(0, cursor - visible + 1)
+            body = Text()
+            for index in range(start, min(start + visible, len(rows))):
+                label, _ = rows[index]
+                line = Text(("› " if index == cursor else "  ") + " ".join(label.split()))
+                line.truncate(max(1, min(width, console.width) - 4), overflow="ellipsis")
+                body.append_text(line)
+                if index == cursor:
+                    body.stylize("bold black on cyan", len(body) - len(line))
+                if index + 1 < min(start + visible, len(rows)):
+                    body.append("\n")
+            console.clear()
+            console.print(Panel(body, title=Text(title), border_style="cyan",
+                                padding=(0, 1)), width=width)
+            console.print(Text("↑/↓ Move   Enter Select   Esc Back", no_wrap=True,
+                               overflow="ellipsis", style="dim"), width=width)
+            try:
+                key = click.getchar()
+            except (KeyboardInterrupt, EOFError):
+                return None
+            if key in ("q", "\x1b"):
+                return None
+            if key in ("\r", "\n", " "):
+                return rows[cursor][1]
+            if key in ("\x1b[A", "\x1bOA", "k"):
+                cursor = max(0, cursor - 1)
+            elif key in ("\x1b[B", "\x1bOB", "j"):
+                cursor = min(len(rows) - 1, cursor + 1)
+
+
 def _setup_preferences() -> None:
-    """Ask for preferences and save them after the prompts complete."""
-    language = Prompt.ask("Search language", choices=["en", "any"],
-                          default=state.get_setting("language"), console=console)
-    categories = ""
-    if Confirm.ask("Enable random book suggestions?", default=bool(
-        state.get_setting("categories")
-    ), console=console):
-        categories = Prompt.ask(
-            "Favorite categories (comma-separated)",
-            default=state.get_setting("categories") or "science fiction, history",
-            console=console,
-        )
-    state.set_setting("language", language)
-    state.set_setting("categories", categories)
-    state.set_setting("setup_complete", "yes")
+    language = state.get_setting("language")
+    minutes = int(state.get_setting("minutes"))
+    categories = set(filter(None, map(str.strip, state.get_setting("categories").split(","))))
+    choices = (*CATEGORY_CHOICES, *sorted(categories.difference(CATEGORY_CHOICES)))
+    cursor = 0
+    while True:
+        rows = [
+            (f"Search language   {'English' if language == 'en' else 'Any language'}", "language"),
+            (f"Reading time   {minutes} min", "minutes"),
+            *((f"{'✓' if category in categories else '○'} Suggest {category}", f"category:{category}")
+              for category in choices),
+            ("Save and return", "save"),
+        ]
+        action = _menu("Settings · select categories to enable suggestions", rows, cursor)
+        if action is None:
+            return
+        cursor = next(index for index, (_, key) in enumerate(rows) if key == action)
+        if action == "save":
+            state.set_setting("language", language)
+            state.set_setting("minutes", str(minutes))
+            state.set_setting("categories", ", ".join(sorted(categories)))
+            return
+        if action == "language":
+            language = "any" if language == "en" else "en"
+        elif action == "minutes":
+            times = sorted({5, 10, 15, 20, 30, 45, 60, minutes})
+            selection = _menu("Reading time", [(f"{time} minutes", str(time)) for time in times],
+                              times.index(minutes))
+            if selection is not None:
+                minutes = int(selection)
+        else:
+            categories.symmetric_difference_update({action.removeprefix("category:")})
+
+
+def _home() -> None:
+    if state.get_setting("setup_complete") == "no":
+        _setup_preferences()
+        state.set_setting("setup_complete", "yes")
+    while True:
+        books = state.list_books()
+        pages = state.pages_by_book()
+        last = state.last_read()
+        rows = []
+        if last:
+            rows.append((f"Continue · {last['title']}", "continue"))
+        rows.extend((f"{book['title']} · {pages.get(book['identifier'], 0)} pages", str(book["id"]))
+                    for book in books)
+        rows.append(("Search for books", "search"))
+        if state.get_setting("categories"):
+            rows.append(("Random book suggestions", "suggest"))
+        rows.extend([("Reading stats", "stats"), ("Settings", "settings"), ("Quit", "quit")])
+        action = _menu(f"Pyread · Library {len(books)}/{state.MAX_POOL_SIZE}", rows)
+        if action in (None, "quit"):
+            return
+        if action == "settings":
+            _setup_preferences()
+            continue
+        if action == "stats":
+            stats = state.reading_stats()
+            _menu("Reading stats", [
+                *((f"{row['title']} · {row['pages']} pages · {row['sessions']} sessions", "back")
+                  for row in stats),
+                ("Back to library" if stats else "No pages recorded yet · Back", "back"),
+            ])
+            continue
+        try:
+            if action == "suggest":
+                suggest_cmd(category=None, kind="nonfiction")
+            elif action == "search":
+                query = Prompt.ask("Search by title, author, or subject", default="", console=console).strip()
+                if query:
+                    search_cmd(query, "nonfiction", 10, None)
+            else:
+                next_command(None, action == "continue", int(action) if action.isdecimal() else None,
+                             12, None, False)
+        except typer.Exit:
+            pass
+        console.print("[dim]Press any key to return to the library.[/dim]")
+        try:
+            click.getchar()
+        except (KeyboardInterrupt, EOFError):
+            return
 
 
 @app.callback(invoke_without_command=True)
 def launch(ctx: typer.Context) -> None:
-    """Open Pyread and offer to configure it on the first interactive launch."""
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    if interactive and ctx.invoked_subcommand not in ("config", "version") and "--help" not in sys.argv:
-        if state.get_setting("setup_complete") == "no":
-            if Confirm.ask("Set up Pyread preferences?", default=True, console=console):
-                _setup_preferences()
-            else:
-                state.set_setting("setup_complete", "yes")
+    """Open the keyboard-driven library when started without a command."""
     if ctx.invoked_subcommand is None:
-        console.print(ctx.get_help(), markup=False, highlight=False)
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            _home()
+        else:
+            console.print(ctx.get_help(), markup=False, highlight=False)
 
 
 @app.command("config")
@@ -286,10 +391,11 @@ def config_cmd(
     interactive: bool = typer.Option(False, "--interactive", help="Open interactive setup."),
 ) -> None:
     """Show or update reading preferences."""
-    if interactive:
+    if interactive or (language is None and sys.stdin.isatty() and sys.stdout.isatty()):
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise typer.BadParameter("Interactive setup requires a terminal.", param_hint="--interactive")
         _setup_preferences()
+        state.set_setting("setup_complete", "yes")
         return
     if language is not None:
         try:
@@ -299,6 +405,7 @@ def config_cmd(
         console.print(f"[green]Default search language set to {language}.[/green]")
     else:
         console.print(f"Default search language: [bold]{state.get_setting('language')}[/bold]")
+        console.print(f"Reading time: {state.get_setting('minutes')} minutes")
         console.print(Text("Favorite categories: " + (state.get_setting("categories") or "Disabled")))
 
 
@@ -450,7 +557,7 @@ def remove_cmd(book_id: int = typer.Argument(..., help="Book ID from pyread list
 
 @app.command("next")
 def next_command(
-    minutes: int = typer.Option(15, min=1, help="Size the excerpt for approximately this many minutes (not a timer)."),
+    minutes: int | None = typer.Option(None, min=1, help="Override the configured excerpt duration."),
     continue_last: bool = typer.Option(False, "--continue", "-c",
                                        help="Resume the last-read book."),
     book_id: int | None = typer.Option(None, "--book", "-b",
@@ -487,6 +594,7 @@ def next_command(
             console.print("[red]Pool is empty. Try: pyread search psychology[/red]")
             raise typer.Exit(1)
 
+    minutes = minutes if minutes is not None else int(state.get_setting("minutes"))
     target = target_words(minutes, book["kind"])
 
     # --- fetch raw text ---

@@ -23,9 +23,15 @@ uv run pyread config --language en    # restore English
 uv run pyread search history --language any
 ```
 
-On your first interactive launch, Pyread offers to set your search language and
-favorite categories. Setup is optional. Run `uv run pyread config --interactive`
-to change your preferences later or turn suggestions off.
+Run `uv run pyread` to open the library. Use ↑/↓ or `j`/`k` to move,
+Enter to select, and Esc to go back. Open a saved book directly, resume the
+last book, search, or view reading stats from the library.
+
+The first interactive library launch opens Settings. Select language or
+reading time to change it, toggle the categories you want suggestions from,
+then choose **Save and return**. Esc discards edits. Open Settings again from
+the library or with `uv run pyread config`. The reading time sets the default
+excerpt length. `pyread next --minutes 10` overrides it for one session.
 
 Run `uv run pyread suggest` to browse a random shortlist from one of your
 saved categories. Use `uv run pyread suggest --category history` to pick a

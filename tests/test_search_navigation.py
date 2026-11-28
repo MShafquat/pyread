@@ -90,16 +90,12 @@ def test_first_launch_can_skip_setup(tmp_path, monkeypatch):
     from pyread import state
 
     monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
-    terminal = SimpleNamespace(isatty=lambda: True)
-    monkeypatch.setattr(cli.sys, "stdin", terminal)
-    monkeypatch.setattr(cli.sys, "stdout", terminal)
-    monkeypatch.setattr(cli.sys, "argv", ["pyread", "list"])
-    prompts = []
-    monkeypatch.setattr(cli.Confirm, "ask", lambda question, **kwargs: prompts.append(question))
-    context = SimpleNamespace(invoked_subcommand="list")
-    cli.launch(context)
-    cli.launch(context)
-    assert len(prompts) == 1
+    setup_calls = []
+    monkeypatch.setattr(cli, "_setup_preferences", lambda: setup_calls.append(True))
+    monkeypatch.setattr(cli, "_menu", lambda *args: None)
+    cli._home()
+    cli._home()
+    assert setup_calls == [True]
     assert state.get_setting("setup_complete") == "yes"
     assert state.get_setting("categories") == ""
 
@@ -120,3 +116,24 @@ def test_panel_preserves_initial_letters_on_wrapped_preview_lines():
     assert "│ Alpha 漢字" in rendered
     assert "│ Bravo Charlie" in rendered
     assert "│ Deltalong" in rendered
+
+
+
+def test_preference_menu_saves_time_and_categories(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    actions = iter(["minutes", "30", "category:history", "save"])
+    monkeypatch.setattr(cli, "_menu", lambda *args: next(actions))
+    cli._setup_preferences()
+    assert state.get_setting("minutes") == "30"
+    assert state.get_setting("categories") == "history"
+
+
+def test_menu_arrow_selects_second_row(monkeypatch):
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=60, height=16))
+    keys = iter(["\x1b[B", "\r"])
+    monkeypatch.setattr(cli.click, "getchar", lambda: next(keys))
+    assert cli._menu("Library", [("Book", "book"), ("Settings", "settings")]) == "settings"
+    assert "› Settings" in output.getvalue()
