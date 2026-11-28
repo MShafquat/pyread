@@ -35,3 +35,7 @@ uv sync --locked
 uv run --locked pytest -q
 uv build --no-sources
 ```
+
+Stable GitHub releases publish to PyPI once you configure [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
+For an existing release, run **Publish to PyPI** from the Actions tab with its
+version tag and select **Upload to PyPI**.
