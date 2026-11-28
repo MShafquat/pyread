@@ -3,11 +3,13 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pyread"
+name = "pyread-cli"
 version = "0.1.0"
 description = "A terminal-based reading tool."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "click>=8.5.1",
     "pyyaml>=6.0.4",
@@ -15,6 +17,10 @@ dependencies = [
     "rich>=15.0.0",
     "typer>=0.29.3",
 ]
+
+[project.urls]
+Repository = "https://github.com/MShafquat/pyread"
+Issues = "https://github.com/MShafquat/pyread/issues"
 
 [project.scripts]
 pyread = "pyread.cli:app"
