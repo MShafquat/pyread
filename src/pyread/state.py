@@ -136,6 +136,16 @@ def remove_book(book_id: int) -> bool:
         cur = c.execute("DELETE FROM books WHERE id=?", (book_id,))
         return cur.rowcount > 0
 
+def reset_progress(*, remove_books: bool = False) -> None:
+    """Clear reading history and either reset bookmarks or empty the library."""
+    with _conn() as conn:
+        if remove_books:
+            conn.execute("DELETE FROM books")
+        else:
+            conn.execute("UPDATE books SET offset=0, last_read_at=NULL")
+        conn.execute("DELETE FROM reading_sessions")
+
+
 def set_offset(book_id: int, offset: int) -> None:
     with _conn() as c:
         c.execute(

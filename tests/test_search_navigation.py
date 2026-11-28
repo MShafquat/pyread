@@ -234,5 +234,75 @@ def test_first_launch_routes_to_suggestions_then_library(tmp_path, monkeypatch):
 
     assert events == [
         "Settings", "Find your first book", "Choose a topic",
-        {"category": "mystery", "kind": "fiction"}, "Your library", "Your library",
+        {"category": "mystery", "kind": "fiction"}, "Your library",
+        "Your library is empty", "Your library",
     ]
+
+
+def test_reset_progress_requires_confirmation_and_keeps_books(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("setup_complete", "yes")
+    state.add_book("sample", "Sample")
+    state.record_reading(1, 100, 5, 60)
+
+    actions = iter(["remove", "reset", "keep", None])
+    monkeypatch.setattr(cli, "_menu", lambda *args, **kwargs: next(actions))
+    cli._home()
+    assert state.get_book(1)["offset"] == 100
+    assert state.reading_stats()
+
+    actions = iter(["remove", "reset", "reset", None])
+    cli._home()
+    assert state.get_book(1)["offset"] == 0
+    assert state.last_read() is None
+    assert state.reading_stats() == []
+    assert state.get_setting("setup_complete") == "yes"
+
+
+def test_removing_last_book_offers_discovery_without_settings(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("setup_complete", "yes")
+    state.add_book("sample", "Sample")
+    menus = []
+    actions = iter(["remove", "1", "remove", "library", None])
+
+    def menu(title, rows, **kwargs):
+        menus.append(title)
+        if title == "Your library is empty":
+            assert [action for _, action in rows] == ["search", "suggest", "library"]
+        return next(actions)
+
+    monkeypatch.setattr(cli, "_menu", menu)
+    cli._home()
+    assert state.list_books() == []
+    assert menus == ["Your library", "Edit library", "Remove Sample?",
+                     "Your library is empty", "Your library"]
+
+
+def test_reset_can_empty_library_after_confirmation(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("setup_complete", "yes")
+    state.add_book("sample", "Sample")
+    state.record_reading(1, 100, 5, 60)
+    actions = iter(["remove", "reset-library", "keep", "remove", "reset-library", "reset", "library", None])
+    menus = []
+
+    def menu(title, rows, **kwargs):
+        menus.append(title)
+        if title == "Reset progress and remove all books?":
+            assert rows[0][1] == "keep"
+            assert state.get_book(1)["offset"] == 100
+        return next(actions)
+
+    monkeypatch.setattr(cli, "_menu", menu)
+    cli._home()
+    assert "Your library is empty" in menus
+    assert state.list_books() == []
+    assert state.reading_stats() == []
+    assert state.get_setting("setup_complete") == "yes"

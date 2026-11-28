@@ -593,21 +593,26 @@ def _stats_highlights(stats: list[dict]) -> list[str]:
 
 
 def _home() -> None:
-    welcome_action = None
-    if state.get_setting("setup_complete") == "no":
+    first_launch = state.get_setting("setup_complete") == "no"
+    if first_launch:
         _setup_preferences()
         state.set_setting("setup_complete", "yes")
-        welcome_action = _menu("Find your first book", [
-            ("Search for books", "search"),
-            ("Browse random book suggestions", "suggest"),
-            ("Go to your library", "library"),
-        ])
+    empty_prompted = False
     featured, ready = _prepare_featured(state.list_books())
     awaiting = featured is None and bool(state.get_setting("categories"))
     if featured:
         state.set_setting("last_featured", featured.identifier)
     while True:
         books = state.list_books()
+        welcome_action = None
+        if first_launch or (not books and not empty_prompted):
+            welcome_action = _menu("Find your first book" if first_launch else "Your library is empty", [
+                ("Search for books", "search"),
+                ("Browse random book suggestions", "suggest"),
+                ("Go to your library", "library"),
+            ])
+            first_launch = False
+        empty_prompted = not books
         if featured and any(book["identifier"] == featured.identifier for book in books):
             featured = None
         last = state.last_read()
@@ -620,14 +625,15 @@ def _home() -> None:
         if featured:
             rows.append((f"Read featured book · {featured.title}", "featured"))
         rows.append(("Search for books", "search"))
-        if books:
+        stats = state.reading_stats()
+        if books or stats:
             rows.append(("Edit library", "remove"))
         if state.get_setting("categories"):
             rows.append(("Random book suggestions", "suggest"))
         rows.extend([("Settings", "settings"), ("Quit", "quit")])
         width, height = _terminal_size()
         banner = HOME_BANNER if width >= max(map(len, HOME_BANNER)) and height >= 19 else ("PYREAD",)
-        highlights = tuple(_stats_highlights(state.reading_stats()))
+        highlights = tuple(_stats_highlights(stats))
         quote = _quote_header(featured) if featured else ()
         def show_ready():
             nonlocal featured, awaiting
@@ -649,7 +655,7 @@ def _home() -> None:
             return (*banner, *highlights, *_quote_header(book))
 
         if welcome_action in ("search", "suggest"):
-            action, welcome_action = welcome_action, None
+            action = welcome_action
         else:
             action = _menu("Your library", rows, header=(*banner, *highlights, *quote),
                            home=True, poll=show_ready if awaiting else None)
@@ -659,8 +665,30 @@ def _home() -> None:
             _setup_preferences()
             continue
         if action == "remove":
-            selected = _menu("Edit library · select a book to remove", [(book["title"], str(book["id"])) for book in books])
-            if selected is not None:
+            edits = [(f"Remove · {book['title']}", str(book["id"])) for book in books]
+            edits.append(("Reset all reading progress", "reset"))
+            if books:
+                edits.append(("Reset progress and remove all books", "reset-library"))
+            selected = _menu("Edit library", edits)
+            if selected == "reset-library":
+                confirmed = _menu(
+                    "Reset progress and remove all books?",
+                    [("Keep library", "keep"), ("Remove all books and progress", "reset")],
+                    header=("Clears the library, bookmarks, pages read, and reading time.",
+                            "Your settings and downloads are kept."),
+                )
+                if confirmed == "reset":
+                    state.reset_progress(remove_books=True)
+            elif selected == "reset":
+                confirmed = _menu(
+                    "Reset all reading progress?",
+                    [("Keep progress", "keep"), ("Clear all progress", "reset")],
+                    header=("Clears bookmarks, pages read, and reading time for every book.",
+                            "Your library and settings are kept."),
+                )
+                if confirmed == "reset":
+                    state.reset_progress()
+            elif selected is not None:
                 book = next(book for book in books if str(book["id"]) == selected)
                 if _menu(f"Remove {book['title']}?", [("Keep book", "keep"), ("Remove book", "remove")]) == "remove":
                     state.remove_book(book["id"])
