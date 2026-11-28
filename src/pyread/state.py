@@ -72,7 +72,7 @@ def _conn() -> Iterator[sqlite3.Connection]:
 
 
 
-DEFAULT_SETTINGS = {"language": "en", "categories": "", "setup_complete": "no", "minutes": "15"}
+DEFAULT_SETTINGS = {"language": "en", "categories": "", "setup_complete": "no", "minutes": "15", "last_featured": "", "featured_queue": "{}"}
 
 
 def get_setting(key: str) -> str:

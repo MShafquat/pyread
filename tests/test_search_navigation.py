@@ -150,3 +150,66 @@ def test_nested_views_keep_one_alternate_screen(monkeypatch):
     assert not cli.console.is_alt_screen
     assert output.getvalue().count("\x1b[?1049h") == 1
     assert output.getvalue().count("\x1b[?1049l") == 1
+
+
+def test_featured_quote_uses_saved_category_and_excludes_previous(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("categories", "history")
+    queried = []
+
+    def search(category, *, limit, language, parallel):
+        assert not parallel
+        queried.append((category, language))
+        return [
+            {"title": title, "author": "Author", "identifiers": [identifier]}
+            for title, identifier in [
+                ("Previous", "old"), ("Library book", "owned"), ("Fresh book", "gutenberg:42")
+            ]
+        ]
+
+    monkeypatch.setattr(cli, "search_books", search)
+    monkeypatch.setattr(cli, "available_identifier", lambda ids, language: ids[0])
+    monkeypatch.setattr(cli, "fetch_book_text", lambda _: "One sentence. Two sentences. Three sentences.")
+    featured = next(cli._featured_candidates([{"identifier": "owned"}], "old", [], "history", "en"))
+    assert queried == [("history", "en")]
+    assert featured.title == "Fresh book"
+    assert len(featured.excerpt) == 3
+    attribution = cli._quote_header(featured)[-1]
+    assert "Fresh book" in attribution.plain
+    assert any("https://www.gutenberg.org/ebooks/42" in span.style for span in attribution.spans)
+
+
+def test_home_advertises_q_and_keeps_escape_for_submenus(monkeypatch):
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, width=60, height=16))
+    keys = iter(["\x1b", "q"])
+    monkeypatch.setattr(cli.click, "getchar", lambda: next(keys))
+    assert cli._menu("Library", [("Read", "read")], home=True) is None
+    assert output.getvalue().count("Enter Select   q Quit") == 2
+    assert "Esc Back" not in output.getvalue()
+
+
+def test_featured_queue_prepares_future_launches(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    state.set_setting("categories", "history")
+    candidates = [cli.FeaturedBook(f"id-{i}", f"Book {i}", "Author", "history", ("One.", "Two."))
+                  for i in range(8)]
+    monkeypatch.setattr(cli, "_featured_candidates", lambda *args: iter(candidates))
+    workers = []
+    monkeypatch.setattr(cli, "Thread", lambda **kwargs: SimpleNamespace(
+        start=lambda: workers.append(kwargs["target"])
+    ))
+
+    featured, ready = cli._prepare_featured([])
+    assert featured is None and ready.empty()
+    workers.pop()()
+    assert ready.get_nowait() == candidates[0]
+    state.set_setting("last_featured", candidates[0].identifier)
+
+    featured, _ = cli._prepare_featured([])
+    assert featured.identifier == candidates[1].identifier
+    assert len(workers) == 1

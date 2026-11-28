@@ -69,7 +69,9 @@ Reading stats include time spent with the interactive reader open. Older session
 
 In Settings, use Left/Right or Tab to switch between General, Fiction, and
 Nonfiction. Toggle topics with Enter. The featured excerpt on the home screen
-opens a preview and an option to add the book and start reading.
+opens a preview and an option to add the book and start reading. At launch, Pyread looks for
+a different downloadable book from your saved suggestion topics. The feature
+stays fixed during that session and appears when a suitable excerpt is available.
 
 Book progress is an estimate based on your saved position in the cached edition.
 The reader also shows the current excerpt page. OCR cleanup removes recognizable

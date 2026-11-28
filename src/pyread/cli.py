@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 import random
+import re
 import sys
-from dataclasses import dataclass
+from urllib.parse import quote as url_quote
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass
+from queue import Empty, SimpleQueue
+from threading import Thread
 from time import monotonic
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -317,12 +323,13 @@ SUGGESTION_TABS = {
 
 
 def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0,
-          header: tuple[str, ...] = (), *, tabs: bool = False) -> str | None:
+          header: tuple[str | Text, ...] = (), *, tabs: bool = False, home: bool = False,
+          poll: Callable[[], tuple[str | Text, ...] | None] | None = None) -> str | None:
     """Choose a row immediately with arrows and Enter, restoring the shell on exit."""
-    with _screen():
+    with _screen(), key_reader() as read_key:
         while True:
             width, height = _terminal_size()
-            shown_header = header if height >= len(header) + 7 else header[-3:] if height >= 10 else ()
+            shown_header = header[-max(0, height - 7):] if height > 7 else ()
             visible = max(1, height - 5 - len(shown_header))
             start = max(0, cursor - visible + 1)
             body = Text()
@@ -337,17 +344,32 @@ def _menu(title: str, rows: list[tuple[str, str]], cursor: int = 0,
                     body.append("\n")
             console.clear()
             for line in shown_header:
-                console.print(Text(line, style="bold cyan", no_wrap=True, overflow="ellipsis"), width=width)
+                content = line if isinstance(line, Text) else Text(line, style="bold cyan")
+                console.print(content, width=width, no_wrap=True, overflow="ellipsis")
             console.print(Panel(body, title=Text(title), border_style="cyan",
                                 padding=(0, 1)), width=width)
             controls = "←/→ Tabs   " if tabs else ""
-            console.print(Text(controls + "↑/↓ Move   Enter Select   Esc Back", no_wrap=True,
+            hint = "↑/↓ Move   Enter Select"
+            hint += "   q Quit" if home else "   Esc Back"
+            console.print(Text(controls + hint, no_wrap=True,
                                overflow="ellipsis", style="dim"), width=width)
             try:
-                key = click.getchar()
+                if poll:
+                    while (key := read_key(0.25)) is None:
+                        selected = rows[cursor][1]
+                        updated = poll()
+                        if updated is not None:
+                            header = updated
+                            poll = None
+                            cursor = next(i for i, (_, action) in enumerate(rows) if action == selected)
+                            break
+                    if key is None:
+                        continue
+                else:
+                    key = read_key()
             except (KeyboardInterrupt, EOFError):
                 return None
-            if key in ("q", "\x1b"):
+            if key in ("q", "Q") or (not home and key == "\x1b"):
                 return None
             if tabs and key in ("\x1b[D", "\x1bOD"):
                 return "previous-tab"
@@ -420,16 +442,113 @@ def _reading_time(seconds: int | None) -> str:
     return f"{minutes}m {remainder:02d}s" if minutes else f"{remainder}s"
 
 
-HOME_BANNER = ("=======================", "   P Y R E A D", "=======================")
+# Generated with pyfiglet -f standard PYREAD.
+HOME_BANNER = (
+    ' ______   ______  _____    _    ____',
+    '|  _ \\ \\ / /  _ \\| ____|  / \\  |  _ \\',
+    '| |_) \\ V /| |_) |  _|   / _ \\ | | | |',
+    '|  __/ | | |  _ <| |___ / ___ \\| |_| |',
+    '|_|    |_| |_| \\_\\_____/_/   \\_\\____/',
+)
 
-# The opening sentence from Project Gutenberg eBook 1342.
-FEATURED_BOOK = {
-    "identifier": "gutenberg:1342",
-    "title": "Pride and Prejudice",
-    "author": "Jane Austen",
-    "excerpt": "It is a truth universally acknowledged, that a single man in possession "
-               "of a good fortune must be in want of a wife.",
-}
+@dataclass(frozen=True)
+class FeaturedBook:
+    identifier: str
+    title: str
+    author: str
+    category: str
+    excerpt: tuple[str, ...]
+
+
+def _featured_candidates(books: list[dict], previous: str, queued: list[FeaturedBook],
+                         topics: str, language: str) -> Iterator[FeaturedBook]:
+    categories = [topic.strip() for topic in topics.split(",") if topic.strip()]
+    if not categories:
+        return
+    if previous.isdecimal():
+        previous = f"gutenberg:{previous}"
+    excluded = {book["identifier"] for book in books} | {previous} | {book.identifier for book in queued}
+    directory = state.DB_PATH.parent / "books"
+    random.shuffle(categories)
+    for category in categories[:3]:
+        try:
+            candidates = search_books(category, limit=20, language=language, parallel=False)
+        except requests.RequestException:
+            continue
+        random.shuffle(candidates)
+        eligible = [book for book in candidates if excluded.isdisjoint(book["identifiers"])]
+        for book in eligible[:5]:
+            if not excluded.isdisjoint(book["identifiers"]):
+                continue
+            identifier = available_identifier(book["identifiers"][:3], language)
+            if not identifier:
+                continue
+            try:
+                raw = cached_text(directory, identifier, lambda: fetch_book_text(identifier))
+            except (OSError, ValueError, requests.RequestException):
+                continue
+            content, _ = strip_front_matter(raw)
+            passage = " ".join(text for text, _, _ in collect_segments(content, 160))
+            sentences = re.findall(r'[^.!?]*[.!?]+[”"]?(?=\s|$)', passage)
+            excerpt = tuple(sentence.strip() for sentence in sentences[:3] if sentence.strip())
+            if len(excerpt) >= 2:
+                excluded.update(book["identifiers"])
+                yield FeaturedBook(identifier, book["title"], book["author"], category, excerpt)
+
+FEATURED_QUEUE_SIZE = 5
+
+
+def _prepare_featured(books: list[dict]) -> tuple[FeaturedBook | None, SimpleQueue]:
+    topics = state.get_setting("categories")
+    language = state.get_setting("language")
+    previous = state.get_setting("last_featured")
+    owned = {book["identifier"] for book in books}
+    queued = []
+    payload = json.loads(state.get_setting("featured_queue"))
+    if payload.get("topics") == topics and payload.get("language") == language:
+        queued = [FeaturedBook(**entry) for entry in payload["books"]
+                  if entry["identifier"] not in owned and entry["identifier"] != previous]
+    featured = queued.pop(0) if queued else None
+    ready = SimpleQueue()
+
+    def save():
+        state.set_setting("featured_queue", json.dumps({
+            "topics": topics, "language": language, "books": [asdict(book) for book in queued],
+        }))
+
+    if featured:
+        save()
+    if topics and len(queued) < FEATURED_QUEUE_SIZE:
+        def refill():
+            try:
+                previous_id = featured.identifier if featured else previous
+                for candidate in _featured_candidates(books, previous_id, queued, topics, language):
+                    queued.append(candidate)
+                    save()
+                    if not featured and len(queued) == 1:
+                        ready.put(candidate)
+                    if len(queued) >= FEATURED_QUEUE_SIZE + (not featured):
+                        break
+            finally:
+                ready.put(None)
+
+        Thread(target=refill, daemon=True, name="pyread-featured").start()
+    return featured, ready
+
+
+def _quote_header(book: FeaturedBook) -> tuple[Text, ...]:
+    width = max(1, min(_terminal_size()[0], console.width) - 2)
+    excerpt = f"“{' '.join(book.excerpt)}”"
+    preview = _preview_lines(excerpt, width, 5).plain.splitlines()
+    if book.identifier.startswith("gutenberg:"):
+        number = book.identifier.removeprefix("gutenberg:")
+        url = f"https://www.gutenberg.org/ebooks/{number}"
+    else:
+        url = f"https://archive.org/details/{url_quote(book.identifier, safe='')}"
+    attribution = Text("— ", style="bold")
+    attribution.append(book.title, style=f"underline cyan link {url}")
+    attribution.append(f" · {book.author} · {book.category.title()}", style="bold")
+    return (*(Text(line, style="italic") for line in preview), attribution)
 
 
 @dataclass(frozen=True)
@@ -477,29 +596,55 @@ def _home() -> None:
     if state.get_setting("setup_complete") == "no":
         _setup_preferences()
         state.set_setting("setup_complete", "yes")
+    featured, ready = _prepare_featured(state.list_books())
+    awaiting = featured is None and bool(state.get_setting("categories"))
+    if featured:
+        state.set_setting("last_featured", featured.identifier)
     while True:
         books = state.list_books()
+        if featured and any(book["identifier"] == featured.identifier for book in books):
+            featured = None
         last = state.last_read()
         labels = _saved_book_labels(books)
-        featured = not any(book["identifier"] == FEATURED_BOOK["identifier"] for book in books)
         rows = []
         if last:
             rows.append((f"Continue · {labels.get(last['id'], last['title'])}", "continue"))
         rows.extend((labels[book["id"]], str(book["id"]))
                     for book in books)
         if featured:
-            rows.append((f"Featured · {FEATURED_BOOK['title']} — {FEATURED_BOOK['author']}", "featured"))
+            rows.append((f"Read featured book · {featured.title}", "featured"))
         rows.append(("Search for books", "search"))
         if books:
             rows.append(("Edit library", "remove"))
         if state.get_setting("categories"):
             rows.append(("Random book suggestions", "suggest"))
         rows.extend([("Settings", "settings"), ("Quit", "quit")])
-        highlights = _stats_highlights(state.reading_stats())
-        if featured:
-            highlights.append(f"“{FEATURED_BOOK['excerpt']}”")
-        action = _menu(f"Pyread · Library {len(books)}/{state.MAX_POOL_SIZE}", rows,
-                       header=(*HOME_BANNER, "", *highlights))
+        width, height = _terminal_size()
+        banner = HOME_BANNER if width >= max(map(len, HOME_BANNER)) and height >= 19 else ("PYREAD",)
+        highlights = tuple(_stats_highlights(state.reading_stats()))
+        quote = _quote_header(featured) if featured else ()
+        def show_ready():
+            nonlocal featured, awaiting
+            if not awaiting:
+                return None
+            try:
+                book = ready.get_nowait()
+            except Empty:
+                return None
+            awaiting = False
+            if book is None:
+                return (*banner, *highlights)
+            if (book.category not in {topic.strip() for topic in state.get_setting("categories").split(",")}
+                    or any(item["identifier"] == book.identifier for item in state.list_books())):
+                return (*banner, *highlights)
+            featured = book
+            state.set_setting("last_featured", book.identifier)
+            rows.insert(len(rows) - 1, (f"Read featured book · {book.title}", "featured"))
+            return (*banner, *highlights, *_quote_header(book))
+
+        action = _menu(f"Library {len(books)}/{state.MAX_POOL_SIZE}", rows,
+                       header=(*banner, *highlights, *quote), home=True,
+                       poll=show_ready if awaiting else None)
         if action in (None, "quit"):
             return
         if action == "settings":
@@ -514,8 +659,8 @@ def _home() -> None:
             continue
         console.clear()
         try:
-            if action == "featured":
-                _open_featured_book()
+            if action == "featured" and featured:
+                _open_featured_book(featured)
             elif action == "suggest":
                 suggest_cmd(category=None, kind="nonfiction")
             elif action == "search":
@@ -530,18 +675,17 @@ def _home() -> None:
         _wait_to_close("Press any key to return to the library.")
 
 
-def _open_featured_book() -> None:
-    book = FEATURED_BOOK
-    excerpt = _preview_lines(book["excerpt"], max(1, _terminal_size()[0] - 4), 4)
-    if _menu(book["title"], [("Add and read", "read"), ("Back", "back")],
-             header=tuple(excerpt.plain.splitlines())) != "read":
+def _open_featured_book(book: FeaturedBook) -> None:
+    if _menu(book.title, [("Add and read", "read"), ("Back", "back")],
+             header=_quote_header(book)) != "read":
         return
     console.clear()
-    if not state.add_book(book["identifier"], title=book["title"], author=book["author"],
-                          kind="fiction", genre="classics"):
+    kind = "fiction" if book.category in SUGGESTION_TABS["Fiction"] else "nonfiction"
+    if not state.add_book(book.identifier, title=book.title, author=book.author,
+                          kind=kind, genre=book.category):
         console.print("Your library is full. Remove a book before adding this one.")
         return
-    saved = next(item for item in state.list_books() if item["identifier"] == book["identifier"])
+    saved = next(item for item in state.list_books() if item["identifier"] == book.identifier)
     next_command(None, False, saved["id"], 12, None, False)
 
 

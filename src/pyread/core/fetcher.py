@@ -132,21 +132,25 @@ def _search_gutenberg(query: str, limit: int, language: str = "en") -> list[dict
     return results
 
 
-def search_books(subject: str, limit: int = 10, language: str = "en") -> list[dict]:
+def search_books(subject: str, limit: int = 10, language: str = "en", *,
+                 parallel: bool = True) -> list[dict]:
     """Search independent catalogs and interleave results without duplicate works."""
     if language not in ("en", "any"):
         raise ValueError("Language must be en or any")
-    catalogs = []
-    errors = []
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [executor.submit(search, subject, limit, language)
-                   for search in (_search_open_library, _search_gutenberg)]
-        for future in futures:
-            try:
-                catalogs.append(future.result())
-            except (requests.RequestException, ValueError) as error:
-                errors.append(error)
-                catalogs.append([])
+    def query(search):
+        try:
+            return search(subject, limit, language), None
+        except (requests.RequestException, ValueError) as error:
+            return [], error
+
+    providers = (_search_open_library, _search_gutenberg)
+    if parallel:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(query, providers))
+    else:
+        responses = [query(provider) for provider in providers]
+    catalogs = [books for books, _ in responses]
+    errors = [error for _, error in responses if error is not None]
     if not any(catalogs) and errors:
         raise requests.RequestException("A book catalog was unavailable and no results were found") from errors[-1]
     seen = set()
