@@ -30,7 +30,9 @@ last book, search, or choose **Edit library** to remove a book. The home screen 
 The first interactive library launch opens Settings. Select language or
 reading time to change it, toggle the categories you want suggestions from,
 then choose **Save and return**. Esc discards edits. Open Settings again from
-the library or with `uv run pyread config`. The reading time sets the default
+the library or with `uv run pyread config`. After first-launch settings, choose
+search, random suggestions, or go straight to your library. Later launches open
+the library directly. The reading time sets the default
 excerpt length. `pyread next --minutes 10` overrides it for one session.
 
 Run `uv run pyread suggest` to browse a random shortlist across your

@@ -213,3 +213,26 @@ def test_featured_queue_prepares_future_launches(tmp_path, monkeypatch):
     featured, _ = cli._prepare_featured([])
     assert featured.identifier == candidates[1].identifier
     assert len(workers) == 1
+
+
+def test_first_launch_routes_to_suggestions_then_library(tmp_path, monkeypatch):
+    from pyread import state
+
+    monkeypatch.setattr(state, "DB_PATH", tmp_path / "state.db")
+    events = []
+
+    def menu(title, rows, **kwargs):
+        events.append(title)
+        return {"Find your first book": "suggest", "Choose a topic": "mystery"}.get(title)
+
+    monkeypatch.setattr(cli, "_menu", menu)
+    monkeypatch.setattr(cli, "_setup_preferences", lambda: events.append("Settings"))
+    monkeypatch.setattr(cli, "suggest_cmd", lambda **kwargs: events.append(kwargs))
+    monkeypatch.setattr(cli, "_wait_to_close", lambda _: None)
+    cli._home()
+    cli._home()
+
+    assert events == [
+        "Settings", "Find your first book", "Choose a topic",
+        {"category": "mystery", "kind": "fiction"}, "Your library", "Your library",
+    ]

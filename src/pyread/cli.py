@@ -593,9 +593,15 @@ def _stats_highlights(stats: list[dict]) -> list[str]:
 
 
 def _home() -> None:
+    welcome_action = None
     if state.get_setting("setup_complete") == "no":
         _setup_preferences()
         state.set_setting("setup_complete", "yes")
+        welcome_action = _menu("Find your first book", [
+            ("Search for books", "search"),
+            ("Browse random book suggestions", "suggest"),
+            ("Go to your library", "library"),
+        ])
     featured, ready = _prepare_featured(state.list_books())
     awaiting = featured is None and bool(state.get_setting("categories"))
     if featured:
@@ -642,9 +648,11 @@ def _home() -> None:
             rows.insert(len(rows) - 1, (f"Read featured book · {book.title}", "featured"))
             return (*banner, *highlights, *_quote_header(book))
 
-        action = _menu(f"Library {len(books)}/{state.MAX_POOL_SIZE}", rows,
-                       header=(*banner, *highlights, *quote), home=True,
-                       poll=show_ready if awaiting else None)
+        if welcome_action in ("search", "suggest"):
+            action, welcome_action = welcome_action, None
+        else:
+            action = _menu("Your library", rows, header=(*banner, *highlights, *quote),
+                           home=True, poll=show_ready if awaiting else None)
         if action in (None, "quit"):
             return
         if action == "settings":
@@ -662,7 +670,18 @@ def _home() -> None:
             if action == "featured" and featured:
                 _open_featured_book(featured)
             elif action == "suggest":
-                suggest_cmd(category=None, kind="nonfiction")
+                category = None
+                kind = "nonfiction"
+                if not state.get_setting("categories"):
+                    category = _menu("Choose a topic", [
+                        (topic.title(), topic)
+                        for topics in SUGGESTION_TABS.values() for topic in topics
+                    ])
+                    if category is None:
+                        continue
+                    if category in SUGGESTION_TABS["Fiction"]:
+                        kind = "fiction"
+                suggest_cmd(category=category, kind=kind)
             elif action == "search":
                 query = Prompt.ask("Search by title, author, or subject", default="", console=console).strip()
                 if query:
