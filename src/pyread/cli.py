@@ -10,16 +10,20 @@ def version() -> None:
     typer.echo(f"pyread {__version__}")
 
 @app.command("next")
-@app.command("next")
-def next_command() -> None:
-    """Fetch your next reading excerpt."""
+def next_command(
+    minutes: int = typer.Option(15, help="Reading time in minutes."),
+) -> None:
+    """Fetch your next reading excerpt, sized to your time goal."""
     import random
     from rich.console import Console
     from rich.panel import Panel
-    from pyread.core.extractor import paragraphs
+    from rich.text import Text
+    from pyread.core.budget import target_words
+    from pyread.core.extractor import collect_until
     from pyread.core.fetcher import find_book, fetch_ia_text
 
     console = Console(width=120)
+    target = target_words(minutes)
 
     book = find_book("psychology")
     if not book:
@@ -33,24 +37,16 @@ def next_command() -> None:
             console.print(f"[red]{e}[/red]")
             raise typer.Exit(1)
 
-    paras = paragraphs(text)
-    if not paras:
+    # Skip a random starting paragraph so repeated runs don't hit the same opening.
+    excerpt, _ = collect_until(text, target)
+    if not excerpt:
         console.print("[red]No usable paragraphs.[/red]")
         raise typer.Exit(1)
 
-    excerpt = random.choice(paras)
-
     console.print()
+    console.print(Panel(Text(excerpt), width=120, padding=(1, 2), border_style="dim"))
     console.print(
-        Panel(
-            excerpt,
-            width=120,
-            padding=(1, 2),
-            border_style="dim",
-        )
-    )
-    console.print(
-        f"[dim]— {book['title']}, {book['author']}[/dim]",
+        f"[dim]— {book['title']}, {book['author']} · {minutes} min · ~{target} words[/dim]",
         justify="right",
     )
 
